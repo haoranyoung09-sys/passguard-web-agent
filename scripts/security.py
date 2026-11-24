@@ -279,6 +279,35 @@ def sanitize_profile_name(name: str) -> str:
     return cleaned
 
 
+def narrow_domains(contract_domains: list[str], cli_domains: list[str]) -> list[str]:
+    """Strictly narrow contract_domains with cli_domains; reject any widening.
+
+    If contract_domains is empty, returns normalized cli_domains.
+    If contract_domains is non-empty, every domain in cli_domains must match
+    an existing domain or subdomain in contract_domains; otherwise raises ValueError.
+    """
+    base = [d.strip().lower().lstrip(".") for d in contract_domains if d.strip()]
+    req = [d.strip().lower().lstrip(".") for d in cli_domains if d.strip()]
+    if not req:
+        return base
+    if not base:
+        return req
+
+    narrowed: list[str] = []
+    rejected: list[str] = []
+    for d in req:
+        if any(d == b or d.endswith(f".{b}") for b in base):
+            narrowed.append(d)
+        else:
+            rejected.append(d)
+    if rejected:
+        raise ValueError(
+            f"CONTRACT_WIDENING_DENIED: Requested domain(s) {', '.join(rejected)} "
+            f"are outside contract allowlist ({', '.join(base)})."
+        )
+    return narrowed
+
+
 def is_domain_allowed(url: str, allowed_domains: Iterable[str]) -> bool:
     """Check whether a URL's hostname matches the domain allowlist.
 
@@ -351,10 +380,12 @@ def summarize_write_payload(post_data: str | None, policy: SecurityPolicy) -> st
     sensitive_keys = ("password", "passwd", "token", "secret", "api_key", "authorization", "cookie")
 
     def _fmt_kv(key: str, val: str) -> str:
-        low = key.lower()
+        safe_key = " ".join(str(key).splitlines()).strip()[:64]
+        low = safe_key.lower()
         if any(s in low for s in sensitive_keys):
-            return f"  - {key}: [REDACTED]"
-        return f"  - {key}: {redact_text(val[:120], policy)}"
+            return f"  - {safe_key}: [REDACTED]"
+        safe_val = " ".join(redact_text(val[:120], policy).splitlines()).strip()
+        return f"  - {safe_key}: {safe_val}"
 
     trimmed = post_data[:1200]
     try:

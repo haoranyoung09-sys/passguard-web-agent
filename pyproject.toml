@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "passguard-web-agent"
-version = "0.2.0"
-description = "Isolated, credential-safe web automation skill and browser proxy for AI agents."
+version = "0.3.0"
+description = "Isolated, credential-safe web automation skill and MCP server for AI agents."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -17,3 +17,7 @@ dependencies = [
 [project.scripts]
 passguard-browser = "scripts.safe_browser:main"
 passguard-mcp = "scripts.mcp_server:main"
+
+[tool.setuptools]
+packages = ["scripts"]
+include-package-data = true

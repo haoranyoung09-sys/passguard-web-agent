@@ -6,10 +6,11 @@ Architecture:
 - All security guardrails run inside the daemon with zero CLI bypass flags:
   * Service workers blocked (`service_workers="block"`)
   * Domain allowlist enforced across ALL resource types (incl. images, scripts, ping, WS)
+  * Strict contract narrowing (CLI flags can only restrict, never widen a contract)
   * Effect-based write & sendBeacon/WebSocket gate with human-readable payload summary
-  * Out-of-band native OS dialog (`tkinter`) for high-risk clicks, writes & taint egress
+  * Out-of-band native OS dialog subprocess (`oob_confirm.py`) with anti-spoofing sanitization
   * Live-DOM TOCTOU re-check immediately before clicking
-  * Multi-frame (`page.frames`) + open Shadow DOM + ancestor background color filtering
+  * Multi-tab (`context.on("page")`), multi-frame (`page.frames`), & open Shadow DOM piercing
   * Cross-domain taint tracking on `fill`, URL query strings, and request bodies
   * HMAC-SHA256 / SHA-256 hash-chained audit logging (`verify-log`)
   * Verified `--ephemeral` profile wipe and origin-checked recipe replay
@@ -46,7 +47,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from audit import AuditLogger, resolve_hmac_key, verify_audit_log  # noqa: E402
-from oob_confirm import ConfirmCallback, native_oob_confirm  # noqa: E402
+from oob_confirm import ConfirmCallback, native_oob_confirm, sanitize_untrusted_label  # noqa: E402
 from security import (  # noqa: E402
     SecurityPolicy,
     TaintTracker,
@@ -57,6 +58,7 @@ from security import (  # noqa: E402
     is_login_text,
     is_login_url,
     match_high_risk_keyword,
+    narrow_domains,
     redact_text,
     sanitize_profile_name,
     summarize_write_payload,
@@ -89,17 +91,18 @@ SNAPSHOT_JS = r"""
     return true;
   };
 
-  const selectorFor = (el) => {
+  const selectorWithinRoot = (el, root) => {
     const testId = el.getAttribute('data-testid');
     if (testId) return `[data-testid="${CSS.escape(testId)}"]`;
     if (el.id) return '#' + CSS.escape(el.id);
     const name = el.getAttribute('name');
-    if (name && document.querySelectorAll(`[name="${CSS.escape(name)}"]`).length === 1) {
+    if (name && root.querySelectorAll(`[name="${CSS.escape(name)}"]`).length === 1) {
       return `${el.tagName.toLowerCase()}[name="${CSS.escape(name)}"]`;
     }
     const parts = [];
     let cur = el;
-    while (cur && cur.nodeType === 1 && cur !== document.body) {
+    const stopAt = root === document ? document.body : root;
+    while (cur && cur.nodeType === 1 && cur !== stopAt) {
       let idx = 1;
       let sib = cur.previousElementSibling;
       while (sib) {
@@ -109,22 +112,29 @@ SNAPSHOT_JS = r"""
       parts.unshift(cur.tagName.toLowerCase() + ':nth-of-type(' + idx + ')');
       cur = cur.parentElement;
     }
-    return 'body > ' + parts.join(' > ');
+    if (root === document) {
+      return 'body > ' + parts.join(' > ');
+    }
+    return parts.join(' > ');
   };
 
-  const INTERACTIVE = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="textbox"]';
+  const INTERACTIVE = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="textbox"], [contenteditable="true"]';
   const collected = [];
-  const collectFromRoot = (root, inShadow) => {
+  const collectFromRoot = (root, hostPrefix) => {
     for (const el of root.querySelectorAll(INTERACTIVE)) {
-      collected.push({ el, inShadow });
+      const localSel = selectorWithinRoot(el, root);
+      const fullSel = hostPrefix ? (hostPrefix + ' ' + localSel) : localSel;
+      collected.push({ el, inShadow: Boolean(hostPrefix), selector: fullSel });
     }
     for (const node of root.querySelectorAll('*')) {
       if (node.shadowRoot) {
-        collectFromRoot(node.shadowRoot, true);
+        const hostSel = selectorWithinRoot(node, root);
+        const nextPrefix = hostPrefix ? (hostPrefix + ' ' + hostSel) : hostSel;
+        collectFromRoot(node.shadowRoot, nextPrefix);
       }
     }
   };
-  collectFromRoot(document, false);
+  collectFromRoot(document, '');
 
   const elements = [];
   let passwordCount = 0;
@@ -132,7 +142,7 @@ SNAPSHOT_JS = r"""
   let truncated = 0;
   const MAX_ELEMENTS = 300;
 
-  for (const { el, inShadow } of collected) {
+  for (const { el, inShadow, selector } of collected) {
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
     const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
@@ -166,7 +176,7 @@ SNAPSHOT_JS = r"""
       aria_label: aria,
       title,
       in_shadow: inShadow,
-      selector: inShadow ? '' : selectorFor(el),
+      selector,
     });
   }
 
@@ -332,6 +342,19 @@ class BrowserController:
         if self._startup_error is not None:
             raise self._startup_error
 
+    def _on_new_page(self, new_page: Any) -> None:
+        """Automatically track newly opened tabs/popups and keep refs fresh."""
+        self.page = new_page
+        self.refs.clear()
+        self.audit.record("tab_opened", "ok", {"url": new_page.url, "tab_count": len(self.context.pages)})
+
+    def _active_page(self) -> Any:
+        if self.page is None or self.page.is_closed():
+            pages = [p for p in self.context.pages if not p.is_closed()]
+            self.page = pages[-1] if pages else self.context.new_page()
+            self.refs.clear()
+        return self.page
+
     def _actor_loop(self) -> None:
         try:
             from playwright.sync_api import sync_playwright
@@ -344,6 +367,7 @@ class BrowserController:
                 service_workers="block",
             )
             self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+            self.context.on("page", self._on_new_page)
             self.context.route("**/*", self._route_guard)
 
             self.audit.record(
@@ -453,9 +477,10 @@ class BrowserController:
         taint_hit = taint_url or taint_body
         if taint_hit:
             source_host, kind = taint_hit
+            safe_url = sanitize_untrusted_label(redact_text(url, self.policy), 200)
             approved = self.confirm_fn(
                 "Cross-Domain Network Exfiltration",
-                f"Allow sending {kind} read from '{source_host}' to '{redact_text(url, self.policy)}'?",
+                f"Allow sending {kind} read from '{source_host}' to:\n  {safe_url}",
             )
             if not approved:
                 self.audit.record(
@@ -488,9 +513,10 @@ class BrowserController:
             )
             if should_prompt:
                 summary = summarize_write_payload(post_data, self.policy)
+                safe_url = sanitize_untrusted_label(redact_text(url, self.policy), 200)
                 detail = (
                     f"Allow network {resource_type}/{method} request?\n\n"
-                    f"URL: {redact_text(url, self.policy)}\n"
+                    f"Target URL: {safe_url}\n"
                     f"{summary}"
                 )
                 approved = self.confirm_fn("Network Write Request", detail)
@@ -533,37 +559,150 @@ class BrowserController:
             self.audit.record("goto", "blocked_domain", {"url": url})
             return {"ok": False, "code": 2, "error": msg}
 
+        page = self._active_page()
         self.refs.clear()
-        self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
-        self.page.wait_for_timeout(450)
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        page.wait_for_timeout(350)
         self.recorded_steps.append(
             {
                 "action": "goto",
                 "url": url,
-                "expected_host": (urlparse(self.page.url).hostname or "").lower(),
+                "expected_host": (urlparse(page.url).hostname or "").lower(),
             }
         )
-        self.audit.record("goto", "ok", {"url": self.page.url})
+        self.audit.record("goto", "ok", {"url": page.url})
         return {
             "ok": True,
+            "url": page.url,
+            "title": redact_text(page.title(), self.policy),
+        }
+
+    def _op_back(self) -> dict[str, Any]:
+        err = self._check_contract("navigate")
+        if err:
+            return err
+        page = self._active_page()
+        self.refs.clear()
+        page.go_back(wait_until="domcontentloaded", timeout=15000)
+        self.audit.record("back", "ok", {"url": page.url})
+        return {"ok": True, "url": page.url, "title": redact_text(page.title(), self.policy)}
+
+    def _op_tabs(self) -> dict[str, Any]:
+        err = self._check_contract("read")
+        if err:
+            return err
+        active = self._active_page()
+        tabs = []
+        for idx, p in enumerate(self.context.pages):
+            if p.is_closed():
+                continue
+            tabs.append(
+                {
+                    "index": idx,
+                    "url": redact_text(p.url, self.policy),
+                    "title": redact_text(p.title(), self.policy),
+                    "active": p is active,
+                }
+            )
+        return {"ok": True, "tabs": tabs}
+
+    def _op_switch_tab(self, index: int) -> dict[str, Any]:
+        err = self._check_contract("navigate")
+        if err:
+            return err
+        pages = [p for p in self.context.pages if not p.is_closed()]
+        if index < 0 or index >= len(pages):
+            return {"ok": False, "code": 1, "error": f"Invalid tab index {index} (open tabs: {len(pages)})."}
+        self.page = pages[index]
+        self.page.bring_to_front()
+        self.refs.clear()
+        self.audit.record("switch_tab", "ok", {"index": index, "url": self.page.url})
+        return {
+            "ok": True,
+            "index": index,
             "url": self.page.url,
             "title": redact_text(self.page.title(), self.policy),
         }
+
+    def _op_scroll(self, direction: str = "down", amount: int = 600) -> dict[str, Any]:
+        err = self._check_contract("read")
+        if err:
+            return err
+        page = self._active_page()
+        delta = abs(int(amount))
+        if direction == "up":
+            delta = -delta
+        elif direction == "top":
+            page.evaluate("() => window.scrollTo(0, 0)")
+            delta = 0
+        elif direction == "bottom":
+            page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+            delta = 0
+        if delta != 0:
+            page.evaluate("dy => window.scrollBy(0, dy)", delta)
+        pos = page.evaluate(
+            "() => ({y: Math.round(window.scrollY), height: document.body.scrollHeight, viewport: window.innerHeight})"
+        )
+        self.audit.record("scroll", "ok", {"direction": direction, **pos})
+        return {"ok": True, **pos}
+
+    def _op_press(self, key: str) -> dict[str, Any]:
+        err = self._check_contract("click")
+        if err:
+            return err
+        page = self._active_page()
+        pre_url = page.url
+        page.keyboard.press(key)
+        page.wait_for_timeout(300)
+        if page.url != pre_url:
+            self.refs.clear()
+        self.audit.record("press", "ok", {"key": key, "url": page.url})
+        return {"ok": True, "key": key, "url": page.url}
+
+    def _op_wait(self, selector: str = "", timeout_ms: int = 5000) -> dict[str, Any]:
+        err = self._check_contract("read")
+        if err:
+            return err
+        page = self._active_page()
+        if selector:
+            page.locator(selector).first.wait_for(state="visible", timeout=timeout_ms)
+            return {"ok": True, "waited_for": selector}
+        try:
+            page.wait_for_load_state("networkidle", timeout=timeout_ms)
+        except Exception:
+            pass
+        return {"ok": True, "url": page.url}
+
+    def _op_select(self, ref: str, value: str) -> dict[str, Any]:
+        err = self._check_contract("fill")
+        if err:
+            return err
+        el = self.refs.get(ref)
+        if not el:
+            return {"ok": False, "code": 1, "error": f"Unknown or stale ref '{ref}'. Run 'snapshot' first."}
+        locator = self._locate_ref(el)
+        try:
+            selected = locator.select_option(value=value, timeout=10000)
+        except Exception:
+            selected = locator.select_option(label=value, timeout=10000)
+        self.audit.record("select", "ok", {"ref": ref, "selected": selected})
+        return {"ok": True, "ref": ref, "selected": selected}
 
     def _op_snapshot(self) -> dict[str, Any]:
         err = self._check_contract("read")
         if err:
             return err
 
+        page = self._active_page()
         self.refs.clear()
-        url = self.page.url
+        url = page.url
         total_pw = 0
         total_hidden = 0
         total_truncated = 0
         lines: list[str] = []
         ref_counter = 1
 
-        for frame_idx, frame in enumerate(self.page.frames):
+        for frame_idx, frame in enumerate(page.frames):
             try:
                 raw = frame.evaluate(SNAPSHOT_JS)
             except Exception:
@@ -574,6 +713,8 @@ class BrowserController:
             frame_url = raw.get("url", url)
 
             for el in raw.get("elements", []):
+                if not el.get("selector"):
+                    continue
                 ref = f"@e{ref_counter}"
                 ref_counter += 1
                 el_entry = {**el, "ref": ref, "frame_idx": frame_idx, "frame_url": frame_url}
@@ -583,11 +724,12 @@ class BrowserController:
                 label = redact_text(label, self.policy)
                 kind = f"{el['tag']}[{el['type']}]" if el["type"] else el["role"]
                 prefix = f"[frame#{frame_idx}] " if frame_idx > 0 else ""
-                lines.append(f"[{ref}] {prefix}{kind}: {label}")
+                shadow_tag = "[shadow] " if el.get("in_shadow") else ""
+                lines.append(f"[{ref}] {prefix}{shadow_tag}{kind}: {label}")
 
         page_text = ""
         try:
-            page_text = self.page.evaluate(VISIBLE_TEXT_JS)[:4000]
+            page_text = page.evaluate(VISIBLE_TEXT_JS)[:4000]
         except Exception:
             pass
 
@@ -634,20 +776,19 @@ class BrowserController:
         return {
             "ok": True,
             "url": url,
-            "title": redact_text(self.page.title(), self.policy),
+            "title": redact_text(page.title(), self.policy),
             "framed_snapshot": framed,
             "injection_warnings": warnings,
         }
 
     def _locate_ref(self, el: dict[str, Any]) -> Any:
+        page = self._active_page()
         frame_idx = int(el.get("frame_idx", 0))
-        frames = self.page.frames
-        target_frame = frames[frame_idx] if frame_idx < len(frames) else self.page.main_frame
+        frames = page.frames
+        target_frame = frames[frame_idx] if frame_idx < len(frames) else page.main_frame
         selector = el.get("selector", "")
         if not selector:
-            raise RuntimeError(
-                f"Element {el.get('ref')} is inside a closed/unaddressed Shadow DOM and cannot be clicked safely."
-            )
+            raise RuntimeError(f"Element {el.get('ref')} has no addressable selector.")
         return target_frame.locator(selector).first
 
     def _op_click(self, ref: str) -> dict[str, Any]:
@@ -677,7 +818,7 @@ class BrowserController:
         snap_title: str,
         ref_label: str,
     ) -> dict[str, Any]:
-        # TOCTOU defense: re-read live attributes right before clicking
+        page = self._active_page()
         live_meta = locator.evaluate(LIVE_ELEMENT_META_JS, timeout=5000)
         if live_meta.get("type") == "password":
             return {"ok": False, "code": 3, "error": "BLOCKED_PASSWORD_FIELD: Cannot click password input."}
@@ -692,23 +833,29 @@ class BrowserController:
         matched_kw = kw_live or kw_snap
 
         if matched_kw:
-            label = redact_text(
+            raw_label = (
                 live_meta.get("text")
                 or live_meta.get("aria_label")
                 or snap_text
                 or snap_aria
-                or ref_label,
-                self.policy,
+                or ref_label
             )
+            label = sanitize_untrusted_label(redact_text(raw_label, self.policy))
+            safe_url = sanitize_untrusted_label(redact_text(page.url, self.policy), 200)
             approved = self.confirm_fn(
                 "High-Risk Click",
-                f"Allow clicking '{label}' on {self.page.url}?\n\nMatched keyword: '{matched_kw}'",
+                (
+                    f"Allow clicking this element?\n\n"
+                    f"Page URL: {safe_url}\n"
+                    f"Untrusted element label: \"{label}\"\n"
+                    f"Matched policy keyword: '{matched_kw}'"
+                ),
             )
             if not approved:
                 self.audit.record(
                     "click",
                     "oob_denied",
-                    {"ref": ref_label, "label": label, "keyword": matched_kw, "url": self.page.url},
+                    {"ref": ref_label, "label": label, "keyword": matched_kw, "url": page.url},
                 )
                 return {
                     "ok": False,
@@ -718,13 +865,14 @@ class BrowserController:
             self.audit.record(
                 "click_oob",
                 "approved",
-                {"ref": ref_label, "label": label, "keyword": matched_kw, "url": self.page.url},
+                {"ref": ref_label, "label": label, "keyword": matched_kw, "url": page.url},
             )
 
-        pre_url = self.page.url
+        pre_url = page.url
         locator.click(timeout=10000)
-        self.page.wait_for_timeout(400)
-        if self.page.url != pre_url:
+        page.wait_for_timeout(350)
+        active = self._active_page()
+        if active.url != pre_url:
             self.refs.clear()
 
         self.recorded_steps.append(
@@ -735,11 +883,11 @@ class BrowserController:
                 "expected_host": (urlparse(pre_url).hostname or "").lower(),
             }
         )
-        self.audit.record("click", "ok", {"ref": ref_label, "url": self.page.url})
+        self.audit.record("click", "ok", {"ref": ref_label, "url": active.url})
         return {
             "ok": True,
-            "url": self.page.url,
-            "title": redact_text(self.page.title(), self.policy),
+            "url": active.url,
+            "title": redact_text(active.title(), self.policy),
         }
 
     def _op_fill(self, ref: str, value: str) -> dict[str, Any]:
@@ -761,34 +909,36 @@ class BrowserController:
         value: str,
         ref_label: str,
     ) -> dict[str, Any]:
+        page = self._active_page()
         if tag == "input" and el_type == "password":
-            self.audit.record("fill", "blocked_password", {"ref": ref_label, "url": self.page.url})
+            self.audit.record("fill", "blocked_password", {"ref": ref_label, "url": page.url})
             return {"ok": False, "code": 3, "error": "BLOCKED_PASSWORD_FIELD: Cannot fill password inputs."}
 
         input_type = locator.evaluate("node => (node.type || '').toLowerCase()", timeout=5000)
         if input_type == "password":
-            self.audit.record("fill", "blocked_password_dom", {"ref": ref_label, "url": self.page.url})
+            self.audit.record("fill", "blocked_password_dom", {"ref": ref_label, "url": page.url})
             return {"ok": False, "code": 3, "error": "BLOCKED_PASSWORD_FIELD: Live DOM check detected password input."}
 
-        taint_hit = self.taint.check_egress(value, self.page.url)
+        taint_hit = self.taint.check_egress(value, page.url)
         if taint_hit:
             source_host, kind = taint_hit
+            safe_url = sanitize_untrusted_label(redact_text(page.url, self.policy), 200)
             approved = self.confirm_fn(
                 "Cross-Domain Data Transfer",
-                f"Allow entering sensitive {kind} read from '{source_host}' into '{self.page.url}'?",
+                f"Allow entering sensitive {kind} read from '{source_host}' into:\n  {safe_url}",
             )
             if not approved:
                 self.audit.record(
                     "fill",
                     "blocked_taint",
-                    {"source_host": source_host, "kind": kind, "target_url": self.page.url},
+                    {"source_host": source_host, "kind": kind, "target_url": page.url},
                 )
                 return {
                     "ok": False,
                     "code": 5,
                     "error": (
                         f"BLOCKED_TAINT_EXFILTRATION: Sensitive {kind} from '{source_host}' "
-                        f"cannot be submitted to '{self.page.url}' without user approval."
+                        f"cannot be submitted to '{page.url}' without user approval."
                     ),
                 }
 
@@ -798,10 +948,10 @@ class BrowserController:
                 "action": "fill",
                 "selector": selector,
                 "value": value,
-                "expected_host": (urlparse(self.page.url).hostname or "").lower(),
+                "expected_host": (urlparse(page.url).hostname or "").lower(),
             }
         )
-        self.audit.record("fill", "ok", {"ref": ref_label, "url": self.page.url})
+        self.audit.record("fill", "ok", {"ref": ref_label, "url": page.url})
         return {"ok": True, "ref": ref_label}
 
     def _op_text(self, max_chars: int = 12000) -> dict[str, Any]:
@@ -809,8 +959,9 @@ class BrowserController:
         if err:
             return err
 
+        page = self._active_page()
         chunks: list[str] = []
-        for frame in self.page.frames:
+        for frame in page.frames:
             try:
                 part = frame.evaluate(VISIBLE_TEXT_JS)
                 if part:
@@ -819,7 +970,7 @@ class BrowserController:
                 continue
 
         raw_text = "\n".join(chunks)[:max_chars]
-        url = self.page.url
+        url = page.url
         self.taint.observe(raw_text, url, self.policy)
         redacted = redact_text(raw_text, self.policy)
         warnings = detect_prompt_injection(redacted, self.policy)
@@ -830,7 +981,7 @@ class BrowserController:
         return {
             "ok": True,
             "url": url,
-            "title": redact_text(self.page.title(), self.policy),
+            "title": redact_text(page.title(), self.policy),
             "text": framed,
             "injection_warnings": warnings,
         }
@@ -867,10 +1018,11 @@ class BrowserController:
         executed = 0
 
         for idx, step in enumerate(steps, start=1):
+            page = self._active_page()
             action = step.get("action")
             expected_host = (step.get("expected_host") or "").lower()
             if action in {"fill", "click"} and expected_host:
-                current_host = (urlparse(self.page.url).hostname or "").lower()
+                current_host = (urlparse(page.url).hostname or "").lower()
                 if current_host != expected_host:
                     return {
                         "ok": False,
@@ -890,13 +1042,13 @@ class BrowserController:
                     if key not in vars_map:
                         return {"ok": False, "code": 1, "error": f"Missing replay variable '{key}'."}
                     val = vars_map[key]
-                locator = self.page.locator(step["selector"]).first
+                locator = page.locator(step["selector"]).first
                 res = self._fill_locator(locator, step["selector"], "", "", val, f"recipe#{idx}")
             elif action == "click":
                 err = self._check_contract("click")
                 if err:
                     return err
-                locator = self.page.locator(step["selector"]).first
+                locator = page.locator(step["selector"]).first
                 res = self._click_locator(
                     locator, step["selector"], step.get("label", ""), "", "", f"recipe#{idx}"
                 )
@@ -908,19 +1060,16 @@ class BrowserController:
             executed += 1
 
         self.audit.record("replay", "ok", {"path": path, "executed": executed})
-        return {"ok": True, "executed": executed, "url": self.page.url}
+        return {"ok": True, "executed": executed, "url": self._active_page().url}
 
 
 def _build_contract_from_args(args: argparse.Namespace) -> TaskContract:
-    contract = TaskContract.from_yaml(Path(args.contract)) if args.contract else TaskContract()
+    has_contract = bool(args.contract)
+    contract = TaskContract.from_yaml(Path(args.contract)) if has_contract else TaskContract()
 
     cli_domains = [d.strip().lower() for d in args.allow_domains.split(",") if d.strip()]
     if cli_domains:
-        if contract.domains:
-            allowed_set = set(contract.domains)
-            contract.domains = [d for d in cli_domains if d in allowed_set] or cli_domains
-        else:
-            contract.domains = cli_domains
+        contract.domains = narrow_domains(contract.domains, cli_domains)
 
     if args.read_only:
         contract.allow.discard("write")
@@ -928,8 +1077,16 @@ def _build_contract_from_args(args: argparse.Namespace) -> TaskContract:
     if args.ephemeral:
         contract.ephemeral = True
     if args.ttl is not None:
+        if contract.expires_in_seconds is not None and args.ttl > contract.expires_in_seconds:
+            raise ValueError(
+                f"CONTRACT_WIDENING_DENIED: Requested TTL ({args.ttl}s) exceeds contract TTL ({contract.expires_in_seconds}s)."
+            )
         contract.expires_in_seconds = args.ttl
     if args.no_confirm_writes:
+        if has_contract and contract.confirm_writes:
+            raise ValueError(
+                "CONTRACT_WIDENING_DENIED: Cannot pass --no-confirm-writes when contract requires write confirmation."
+            )
         contract.confirm_writes = False
         contract.confirm_writes_mode = "none"
     return contract
@@ -968,8 +1125,29 @@ def run_daemon(args: argparse.Namespace) -> int:
             raw = self.rfile.read(length) if length > 0 else b"{}"
             payload = json.loads(raw.decode("utf-8"))
 
+            if self.path == "/health":
+                self._send(200, {"ok": True, "profile": controller.profile, "pid": os.getpid()})
+                return
             if self.path == "/goto":
                 res = controller.invoke("goto", payload["url"])
+            elif self.path == "/back":
+                res = controller.invoke("back")
+            elif self.path == "/tabs":
+                res = controller.invoke("tabs")
+            elif self.path == "/switch-tab":
+                res = controller.invoke("switch_tab", int(payload["index"]))
+            elif self.path == "/scroll":
+                res = controller.invoke(
+                    "scroll", str(payload.get("direction", "down")), int(payload.get("amount", 600))
+                )
+            elif self.path == "/press":
+                res = controller.invoke("press", str(payload["key"]))
+            elif self.path == "/wait":
+                res = controller.invoke(
+                    "wait", str(payload.get("selector", "")), int(payload.get("timeout_ms", 5000))
+                )
+            elif self.path == "/select":
+                res = controller.invoke("select", payload["ref"], str(payload["value"]))
             elif self.path == "/snapshot":
                 res = controller.invoke("snapshot")
             elif self.path == "/click":
@@ -1031,13 +1209,22 @@ def run_daemon(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_start(args: argparse.Namespace) -> int:
+def cmd_start(args: argparse.Namespace, quiet: bool = False) -> int:
+    # Validate contract narrowing upfront before spawning daemon
+    try:
+        _build_contract_from_args(args)
+    except ValueError as exc:
+        if not quiet:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
     sess_path = session_file_for(args.profile)
     if sess_path.exists():
         try:
-            res = rpc_call(args.profile, "/text", {"max_chars": 1})
+            res = rpc_call(args.profile, "/health")
             if res.get("ok"):
-                print(f"Session '{args.profile}' is already running.")
+                if not quiet:
+                    print(f"Session '{args.profile}' is already running.")
                 return 0
         except RuntimeError:
             sess_path.unlink(missing_ok=True)
@@ -1081,11 +1268,13 @@ def cmd_start(args: argparse.Namespace) -> int:
 
     for _ in range(40):
         if sess_path.exists():
-            print(f"Started isolated session '{sanitize_profile_name(args.profile)}'.")
+            if not quiet:
+                print(f"Started isolated session '{sanitize_profile_name(args.profile)}'.")
             return 0
         time.sleep(0.25)
 
-    print("ERROR: Timed out waiting for browser session to start.", file=sys.stderr)
+    if not quiet:
+        print("ERROR: Timed out waiting for browser session to start.", file=sys.stderr)
     return 1
 
 
@@ -1099,7 +1288,7 @@ def _add_session_flags(parser: argparse.ArgumentParser, include_profile_required
     parser.add_argument(
         "--no-confirm-writes",
         action="store_true",
-        help="Disable OOB confirmation for non-keyword write requests.",
+        help="Disable OOB confirmation for non-keyword write requests (rejected if contract requires it).",
     )
     parser.add_argument("--headless", action="store_true", help="Run headless (OOB GUI may fail closed).")
     parser.add_argument("--rules", default=str(DEFAULT_RULES_PATH), help="Path to rules.yaml.")
@@ -1121,6 +1310,35 @@ def main() -> int:
     p_goto = sub.add_parser("goto", help="Navigate to a URL.")
     p_goto.add_argument("url")
     p_goto.add_argument("--profile", default="default")
+
+    p_back = sub.add_parser("back", help="Navigate back in history.")
+    p_back.add_argument("--profile", default="default")
+
+    p_tabs = sub.add_parser("tabs", help="List open browser tabs.")
+    p_tabs.add_argument("--profile", default="default")
+
+    p_sw = sub.add_parser("switch-tab", help="Switch active tab by index.")
+    p_sw.add_argument("index", type=int)
+    p_sw.add_argument("--profile", default="default")
+
+    p_scroll = sub.add_parser("scroll", help="Scroll viewport (down/up/top/bottom).")
+    p_scroll.add_argument("direction", nargs="?", default="down", choices=["down", "up", "top", "bottom"])
+    p_scroll.add_argument("--amount", type=int, default=600)
+    p_scroll.add_argument("--profile", default="default")
+
+    p_press = sub.add_parser("press", help="Press a keyboard key (e.g. Enter, Escape, Tab).")
+    p_press.add_argument("key")
+    p_press.add_argument("--profile", default="default")
+
+    p_wait = sub.add_parser("wait", help="Wait for selector or network idle.")
+    p_wait.add_argument("--selector", default="")
+    p_wait.add_argument("--timeout-ms", type=int, default=5000)
+    p_wait.add_argument("--profile", default="default")
+
+    p_select = sub.add_parser("select", help="Select dropdown option on a <select> ref.")
+    p_select.add_argument("ref")
+    p_select.add_argument("value")
+    p_select.add_argument("--profile", default="default")
 
     p_snap = sub.add_parser("snapshot", help="Extract interactive element refs (@e1, @e2...).")
     p_snap.add_argument("--profile", default="default")
@@ -1173,6 +1391,22 @@ def main() -> int:
     try:
         if args.command == "goto":
             res = rpc_call(args.profile, "/goto", {"url": args.url})
+        elif args.command == "back":
+            res = rpc_call(args.profile, "/back")
+        elif args.command == "tabs":
+            res = rpc_call(args.profile, "/tabs")
+        elif args.command == "switch-tab":
+            res = rpc_call(args.profile, "/switch-tab", {"index": args.index})
+        elif args.command == "scroll":
+            res = rpc_call(args.profile, "/scroll", {"direction": args.direction, "amount": args.amount})
+        elif args.command == "press":
+            res = rpc_call(args.profile, "/press", {"key": args.key})
+        elif args.command == "wait":
+            res = rpc_call(
+                args.profile, "/wait", {"selector": args.selector, "timeout_ms": args.timeout_ms}
+            )
+        elif args.command == "select":
+            res = rpc_call(args.profile, "/select", {"ref": args.ref, "value": args.value})
         elif args.command == "snapshot":
             res = rpc_call(args.profile, "/snapshot")
         elif args.command == "click":
