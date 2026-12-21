@@ -1,0 +1,89 @@
+task: "Read-only University of Nottingham Moodle study assistant"
+domains:
+  - moodle.nottingham.ac.uk
+embed_domains:
+  - echo360.org.uk
+  - echo360.com
+  - uniofnottm.sharepoint.com
+  - uonstaff.sharepoint.com
+  - nottingham.ac.uk
+  - h5p.com
+asset_domains:
+  - cdn.jsdelivr.net
+  - fonts.googleapis.com
+  - fonts.gstatic.com
+  - res.cdn.office.net
+  - spoprod-a.akamaihd.net
+  - aadcdn.msauth.net
+  - aadcdn.msftauth.net
+auth_domains:
+  - login.microsoftonline.com
+  - login.live.com
+  - login.microsoft.com
+  - msftauth.net
+  - msauth.net
+  - aadcdn.msauth.net
+  - sts.nottingham.ac.uk
+  - adfs.nottingham.ac.uk
+  - account.activedirectory.windowsazure.com
+auth_callback_paths:
+  - /login/
+  - /auth/oidc/
+  - /auth/shibboleth/
+  - /Shibboleth.sso/
+blocked_url_patterns:
+  - /mod/quiz/attempt.php
+  - /mod/quiz/startattempt.php
+  - /mod/quiz/processattempt.php
+  - /mod/quiz/summary.php
+  - /mod/quiz/autosave.ajax.php
+  - action=editsubmission
+  - action=confirmsubmission
+  - action=removesubmission
+  - /mod/forum/post.php
+allow:
+  - navigate
+  - read
+  - click
+max_write_requests: 0
+confirm_writes_mode: strict
+expires_in_seconds: 3600
+ephemeral: false
+allow_downloads: true
+allowed_download_extensions:
+  - .pdf
+  - .pptx
+  - .docx
+  - .txt
+  - .md
+  - .vtt
+  - .srt
+allowed_download_roots:
+  - ~/Documents/MoodleNotes
+  - ~/.passguard-web-agent/downloads
+readonly_safe_post_rules:
+  - host_suffix: moodle.nottingham.ac.uk
+    path_prefix: /lib/ajax/service.php
+    allowed_methods:
+      - core_course_get_*
+      - core_calendar_get_*
+      - core_course_search_*
+      - core_fetch_notifications
+      - core_session_touch
+      - core_output_load_*
+      - core_get_string
+      - core_get_fragment
+      - core_user_get_user_preferences
+      - core_filters_get_*
+      - block_*_get_*
+      - message_popup_get_*
+      - mod_book_*_get_*
+      - tool_mobile_get_*
+  - host_suffix: echo360.org.uk
+    path_prefix: /lti/
+    resource_types:
+      - document
+      - sub_frame
+    require_referer_domains:
+      - moodle.nottingham.ac.uk
+    allow_lti_launch: true

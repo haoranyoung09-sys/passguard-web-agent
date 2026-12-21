@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "passguard-web-agent"
-version = "0.3.0"
+version = "0.4.0"
 description = "Isolated, credential-safe web automation skill and MCP server for AI agents."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -14,10 +14,14 @@ dependencies = [
   "PyYAML>=6.0",
 ]
 
+[project.optional-dependencies]
+moodle = ["pypdf>=4.0", "python-pptx>=0.6.23", "tzdata>=2024.1; sys_platform == 'win32'"]
+audio = ["pyaudiowpatch>=0.2.12", "faster-whisper>=1.0.0"]
+
 [project.scripts]
 passguard-browser = "scripts.safe_browser:main"
 passguard-mcp = "scripts.mcp_server:main"
 
 [tool.setuptools]
-packages = ["scripts"]
+packages = ["scripts", "scripts.moodle"]
 include-package-data = true

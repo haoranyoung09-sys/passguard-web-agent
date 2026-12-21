@@ -184,6 +184,36 @@ def build_tools(locked_contract: Path | None = None) -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "passguard_links",
+            "description": "Extract structured Moodle module sections and links wrapped as untrusted content.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"profile": {"type": "string", "default": "default"}},
+            },
+        },
+        {
+            "name": "passguard_captions",
+            "description": "Extract allowlisted caption tracks or visible transcripts wrapped as untrusted content.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"profile": {"type": "string", "default": "default"}},
+            },
+        },
+        {
+            "name": "passguard_download",
+            "description": "Safely download allowlisted courseware within contract roots and extensions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "profile": {"type": "string", "default": "default"},
+                    "url": {"type": "string", "default": ""},
+                    "ref": {"type": "string", "default": ""},
+                    "out_dir": {"type": "string", "default": ""},
+                    "filename": {"type": "string", "default": ""},
+                },
+            },
+        },
+        {
             "name": "passguard_stop",
             "description": "Close the browser session (and wipe profile if ephemeral).",
             "inputSchema": {
@@ -211,6 +241,8 @@ def _call_tool(
                 ephemeral=False,
                 ttl=None,
                 no_confirm_writes=False,
+                no_downloads=False,
+                download_root=[],
                 headless=False,
                 rules=str(rules_path or safe_browser.DEFAULT_RULES_PATH),
             )
@@ -223,6 +255,8 @@ def _call_tool(
                 ephemeral=bool(args.get("ephemeral", False)),
                 ttl=args.get("ttl"),
                 no_confirm_writes=False,
+                no_downloads=False,
+                download_root=[],
                 headless=False,
                 rules=str(rules_path or safe_browser.DEFAULT_RULES_PATH),
             )
@@ -267,6 +301,21 @@ def _call_tool(
         return safe_browser.rpc_call(
             profile, "/text", {"max_chars": int(args.get("max_chars", 12000))}
         )
+    if name == "passguard_links":
+        return safe_browser.rpc_call(profile, "/links")
+    if name == "passguard_captions":
+        return safe_browser.rpc_call(profile, "/captions")
+    if name == "passguard_download":
+        return safe_browser.rpc_call(
+            profile,
+            "/download",
+            {
+                "url": str(args.get("url", "")),
+                "ref": str(args.get("ref", "")),
+                "out_dir": str(args.get("out_dir", "")),
+                "filename": str(args.get("filename", "")),
+            },
+        )
     if name == "passguard_stop":
         return safe_browser.rpc_call(profile, "/stop")
     raise ValueError(f"Unknown tool: {name}")
@@ -290,7 +339,7 @@ def handle_request(
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "passguard-web-agent", "version": "0.3.0"},
+                "serverInfo": {"name": "passguard-web-agent", "version": "0.4.0"},
             },
         }
     if method == "tools/list":

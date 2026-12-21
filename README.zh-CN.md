@@ -80,6 +80,31 @@ npx skills add haoranyoung09-sys/passguard-web-agent
 - [`contracts/readonly-research.yaml`](contracts/readonly-research.yaml) — 只读调研模板（`max_write_requests: 0`，30 分钟过期）。
 - [`contracts/ecommerce-readonly.yaml`](contracts/ecommerce-readonly.yaml) — 电商比价与查单只读模板（通过 `asset_domains` 放行静态 CDN，禁止任何写操作）。
 - [`contracts/admin-draft-single-write.yaml`](contracts/admin-draft-single-write.yaml) — 后台填表模板（最多允许 `1` 次经 OOB 确认的写请求，退出时 `--ephemeral` 自动销毁 Profile）。
+- [`contracts/nottingham-moodle-readonly.yaml`](contracts/nottingham-moodle-readonly.yaml) — 诺丁汉大学 Moodle 只读学习契约（支持 Microsoft Entra ID SSO、Echo360/SharePoint `embed_domains`、测验与提交路径 `blocked_url_patterns`、默认拒绝的 `readonly_safe_post_rules` 以及根目录受限下载）。
+
+---
+
+## PassGuard v0.4 与诺丁汉 Moodle 学习工具包
+
+PassGuard v0.4 在不放宽只读安全边界的前提下，为已登录 LMS 学习场景扩展了以下能力：
+
+- **纯人工 SSO 登录交接（`safe_browser.py login`）**：强制以可见 Chromium 窗口启动（拒绝 `--headless`），由用户手动完成 Microsoft Entra ID / MFA 登录并复用持久化 Profile。
+- **细粒度契约门禁**：新增 `embed_domains`（隔离放行内嵌视频/文档 iframe）、`blocked_url_patterns`（确定性拦截测验作答、提交编辑与论坛发帖路径），以及 Fail-Closed 的 `readonly_safe_post_rules`（在保持 `max_write_requests: 0` 时仅放行显式列举的只读 AJAX/LTI POST）。
+- **根目录受限的安全下载（`safe_browser.py download`）**：强制校验 `allow_downloads`、`allowed_download_extensions` 与 `allowed_download_roots`，并在 `start` 上提供仅可收紧的 `--no-downloads` 与 `--download-root` 参数。
+- **结构化 LMS 读取命令**：新增 `safe_browser.py links`（提取课程章节与资源链接）与 `safe_browser.py captions`（提取字幕轨或页面可见转录文本）。
+- **Moodle 学习工具包（`scripts/moodle/`）**：
+  - `triage.py` — 下载前智能筛选（`with_answers > neutral > no_answers`、`pdf > pptx > docx`）、低价值过滤、5-gram Jaccard 文本去重（`deduplicate_extracted_texts`）并生成 `materials-manifest.json`。
+  - `module_scaffold.py` — 生成按时间线排序的 `00-module-overview.md` 与 `NN-*.md` 学习目录，并在重跑时增量保留已编辑内容。
+  - `extract_material.py` — 经 PassGuard 脱敏与注入检查提取 `.pdf`、`.pptx`、`.docx`、`.vtt`、`.srt`、`.txt`、`.md`。
+  - `ical_ddl.py` — 纯标准库 RFC 5545 iCal 截止日期跟踪器（`configure`、`upcoming`）。
+  - `lecture_transcribe.py` — 由用户主动启动的 Windows WASAPI 内录实时听写工具，附带视觉回看检查点。
+
+按需在仓库根目录安装可选依赖：
+
+```bash
+pip install -e ".[moodle]"  # 用于 .pdf/.pptx 提取（pypdf + python-pptx）
+pip install -e ".[audio]"   # 用于实时 WASAPI 听写（pyaudiowpatch + faster-whisper）
+```
 
 ---
 

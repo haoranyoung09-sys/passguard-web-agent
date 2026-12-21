@@ -16,6 +16,9 @@ login_url_patterns:
   - /verify-otp
   - /passkey
   - /webauthn
+  - /auth/oidc
+  - /auth/shibboleth
+  - /shibboleth.sso
 
 # Visible page phrases indicating QR / OTP / Passkey authentication prompts.
 login_text_indicators:
@@ -59,6 +62,14 @@ high_risk_keywords:
   - authorize
   - publish
   - wire
+  - attempt quiz
+  - re-attempt quiz
+  - finish attempt
+  - submit all and finish
+  - add submission
+  - submit assignment
+  - 开始测验
+  - 提交测验
 
 # HTTP methods intercepted in read-only mode or write-gate checks.
 read_only_blocked_methods:

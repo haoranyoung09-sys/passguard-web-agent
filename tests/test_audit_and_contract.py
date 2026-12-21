@@ -10,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from audit import AuditLogger, verify_audit_log  # noqa: E402
-from security import SecurityPolicy, TaskContract  # noqa: E402
+from security import SecurityPolicy, TaskContract, is_auth_callback_url  # noqa: E402
 
 
 class TestTaskContractAndAudit(unittest.TestCase):
@@ -40,6 +40,69 @@ class TestTaskContractAndAudit(unittest.TestCase):
         err = contract.check_action("fill")
         self.assertIsNotNone(err)
         self.assertIn("CONTRACT_DENIED", err or "")
+
+    def test_nottingham_contract_loads_with_strict_guardrails(self) -> None:
+        contract = TaskContract.from_yaml(
+            REPO_ROOT / "contracts" / "nottingham-moodle-readonly.yaml"
+        )
+        self.assertEqual(contract.domains, ["moodle.nottingham.ac.uk"])
+        self.assertIn("echo360.org.uk", contract.embed_domains)
+        self.assertIn("h5p.com", contract.embed_domains)
+        self.assertIn("login.microsoftonline.com", contract.auth_domains)
+        self.assertIn("sts.nottingham.ac.uk", contract.auth_domains)
+        self.assertEqual(
+            contract.auth_callback_paths,
+            ["/login/", "/auth/oidc/", "/auth/shibboleth/", "/shibboleth.sso/"],
+        )
+        self.assertIn("/mod/quiz/attempt.php", contract.blocked_url_patterns)
+        self.assertIn("action=editsubmission", contract.blocked_url_patterns)
+        self.assertEqual(contract.allow, {"navigate", "read", "click"})
+        self.assertEqual(contract.max_write_requests, 0)
+        self.assertEqual(contract.confirm_writes_mode, "strict")
+        self.assertEqual(contract.expires_in_seconds, 3600)
+        self.assertFalse(contract.ephemeral)
+        self.assertTrue(contract.allow_downloads)
+        self.assertEqual(
+            contract.allowed_download_extensions,
+            [".pdf", ".pptx", ".docx", ".txt", ".md", ".vtt", ".srt"],
+        )
+        self.assertEqual(
+            contract.allowed_download_roots,
+            ["~/Documents/MoodleNotes", "~/.passguard-web-agent/downloads"],
+        )
+        self.assertEqual(len(contract.readonly_safe_post_rules), 2)
+        self.assertIsNotNone(contract.check_action("fill"))
+        self.assertIsNotNone(contract.check_action("write"))
+        self.assertIsNone(contract.check_action("read"))
+
+        # Verify auth callback prefix matching handles optional trailing slash safely
+        self.assertTrue(
+            is_auth_callback_url(
+                "https://moodle.nottingham.ac.uk/login", contract.auth_callback_paths
+            )
+        )
+        self.assertTrue(
+            is_auth_callback_url(
+                "https://moodle.nottingham.ac.uk/Shibboleth.sso/SAML2/POST",
+                contract.auth_callback_paths,
+            )
+        )
+        self.assertFalse(
+            is_auth_callback_url(
+                "https://moodle.nottingham.ac.uk/login-help", contract.auth_callback_paths
+            )
+        )
+
+        # Verify backward-compatible defaults on existing contracts
+        legacy = TaskContract.from_yaml(REPO_ROOT / "contracts" / "readonly-research.yaml")
+        self.assertEqual(legacy.embed_domains, [])
+        self.assertEqual(legacy.auth_domains, [])
+        self.assertEqual(legacy.auth_callback_paths, [])
+        self.assertEqual(legacy.blocked_url_patterns, [])
+        self.assertEqual(legacy.readonly_safe_post_rules, [])
+        self.assertFalse(legacy.allow_downloads)
+        self.assertEqual(legacy.allowed_download_extensions, [])
+        self.assertEqual(legacy.allowed_download_roots, [])
 
     def test_audit_unkeyed_and_tamper_detection(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

@@ -19,10 +19,12 @@ Architecture:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.server
 import json
 import os
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -34,7 +36,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urljoin, urlparse
 
 import yaml
 
@@ -49,20 +51,46 @@ if str(SCRIPT_DIR) not in sys.path:
 from audit import AuditLogger, resolve_hmac_key, verify_audit_log  # noqa: E402
 from oob_confirm import ConfirmCallback, native_oob_confirm, sanitize_untrusted_label  # noqa: E402
 from security import (  # noqa: E402
+    DENIED_DOWNLOAD_EXTENSIONS,
+    DENIED_DOWNLOAD_MIME_PREFIXES,
     SecurityPolicy,
     TaintTracker,
     TaskContract,
     detect_prompt_injection,
+    is_auth_callback_url,
     is_benign_write_url,
+    is_blocked_url,
     is_domain_allowed,
+    is_download_file_allowed,
+    is_download_path_allowed,
     is_login_text,
     is_login_url,
+    is_readonly_safe_post,
     match_high_risk_keyword,
     narrow_domains,
+    narrow_download_roots,
     redact_text,
     sanitize_profile_name,
     summarize_write_payload,
     wrap_untrusted_content,
+)
+
+MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+MAX_CAPTION_BYTES = 5 * 1024 * 1024
+_WINDOWS_RESERVED_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+_CONTENT_DISP_EXT_RE = re.compile(
+    r"(?:^|;)\s*filename\*\s*=\s*(?:[^']*'[^']*')?([^;\r\n]+)", re.IGNORECASE
+)
+_CONTENT_DISP_QUOTED_RE = re.compile(
+    r'(?:^|;)\s*filename\s*=\s*"([^"]*)"', re.IGNORECASE
+)
+_CONTENT_DISP_TOKEN_RE = re.compile(
+    r"(?:^|;)\s*filename\s*=\s*([^;\r\n]+)", re.IGNORECASE
 )
 
 SNAPSHOT_JS = r"""
@@ -237,9 +265,275 @@ el => ({
   text: (el.innerText || el.value || el.getAttribute('placeholder') || '').trim().slice(0, 200),
   aria_label: (el.getAttribute('aria-label') || '').trim().slice(0, 200),
   title: (el.getAttribute('title') || '').trim().slice(0, 200),
-  type: (el.getAttribute('type') || '').toLowerCase()
+  type: (el.getAttribute('type') || '').toLowerCase(),
+  href: (el.href || el.getAttribute('href') || (el.closest && el.closest('a[href]') ? el.closest('a[href]').href : '') || '')
 })
 """
+
+LINKS_JS = r"""
+() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return false;
+    const style = window.getComputedStyle(el);
+    return style.visibility !== 'hidden' && style.display !== 'none' && parseFloat(style.opacity || '1') > 0.05;
+  };
+
+  const inferActivityType = (anchor) => {
+    const activity = anchor.closest && anchor.closest('li.activity');
+    if (activity) {
+      for (const cls of activity.classList) {
+        if (cls.startsWith('modtype_')) return cls.slice('modtype_'.length);
+      }
+    }
+    const href = anchor.href || '';
+    const match = href.match(/\/mod\/([a-z0-9_]+)\//i);
+    return match ? match[1].toLowerCase() : '';
+  };
+
+  const inferTypeHint = (href, activityType) => {
+    const low = (href || '').toLowerCase();
+    const extMatch = low.split(/[?#]/)[0].match(/\.([a-z0-9]{2,5})$/);
+    if (extMatch) return extMatch[1];
+    if (activityType) return activityType;
+    return 'link';
+  };
+
+  const collectAnchors = (container) => {
+    const seen = new Set();
+    const items = [];
+    for (const a of container.querySelectorAll('a[href]')) {
+      if (!isVisible(a)) continue;
+      const href = a.href || a.getAttribute('href') || '';
+      if (!href || href.startsWith('javascript:') || href === '#') continue;
+      const title = (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+      if (!title) continue;
+      const key = `${title}|${href}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const activityType = inferActivityType(a);
+      items.push({
+        title,
+        href,
+        activity_type: activityType,
+        type_hint: inferTypeHint(href, activityType),
+      });
+    }
+    return items;
+  };
+
+  const sectionNodes = Array.from(document.querySelectorAll('li.section.course-section, li.section.main'));
+  if (sectionNodes.length > 0) {
+    return sectionNodes.map((sec, idx) => {
+      const headerEl = sec.querySelector('.course-section-header .sectionname, .sectionname, h2, h3');
+      const summaryEl = sec.querySelector('.summary, .section_availability, .course-description-item');
+      return {
+        index: idx,
+        title: (headerEl ? headerEl.innerText : `Section ${idx}`).trim().replace(/\s+/g, ' ').slice(0, 200),
+        summary: (summaryEl ? summaryEl.innerText : '').trim().replace(/\s+/g, ' ').slice(0, 500),
+        items: collectAnchors(sec),
+      };
+    });
+  }
+
+  const headings = Array.from(document.querySelectorAll('h2, h3')).filter(isVisible);
+  if (headings.length > 0) {
+    return headings.map((h, idx) => {
+      const parent = h.parentElement || document.body;
+      return {
+        index: idx,
+        title: (h.innerText || '').trim().replace(/\s+/g, ' ').slice(0, 200),
+        summary: '',
+        items: collectAnchors(parent),
+      };
+    }).filter(s => s.title || s.items.length > 0);
+  }
+
+  return [{
+    index: 0,
+    title: document.title || 'Page Links',
+    summary: '',
+    items: collectAnchors(document.body || document),
+  }];
+}
+"""
+
+CAPTIONS_JS = r"""
+() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 1 || rect.height < 1) return false;
+    const style = window.getComputedStyle(el);
+    return style.visibility !== 'hidden' && style.display !== 'none' && parseFloat(style.opacity || '1') > 0.05;
+  };
+
+  const tracks = [];
+  const transcriptLines = [];
+  const seenLines = new Set();
+  const TRACK_KINDS = new Set(['captions', 'subtitles', 'descriptions']);
+  const TRANSCRIPT_SELECTOR = [
+    '[class*="transcript" i]',
+    '[aria-label*="transcript" i]',
+    '[data-testid*="transcript" i]',
+    '.transcript-cue',
+  ].join(', ');
+
+  const MAX_NODE_CHARS = 8000;
+  const MAX_TOTAL_CHARS = 60000;
+  let totalChars = 0;
+
+  const walk = (root) => {
+    for (const track of root.querySelectorAll('track[src]')) {
+      const kind = (track.getAttribute('kind') || '').toLowerCase();
+      if (kind && !TRACK_KINDS.has(kind)) continue;
+      const src = track.src || track.getAttribute('src') || '';
+      if (!src) continue;
+      tracks.push({
+        src,
+        label: (track.getAttribute('label') || '').trim().slice(0, 120),
+        srclang: (track.getAttribute('srclang') || '').trim().slice(0, 32),
+        kind: kind || 'captions',
+      });
+    }
+
+    for (const el of root.querySelectorAll(TRANSCRIPT_SELECTOR)) {
+      if (totalChars >= MAX_TOTAL_CHARS) break;
+      if (!isVisible(el)) continue;
+      const hasVisibleDescendant = Array.from(el.querySelectorAll(TRANSCRIPT_SELECTOR)).some(isVisible);
+      if (hasVisibleDescendant) continue;
+      const txt = (el.innerText || '').trim().replace(/\s+/g, ' ');
+      if (txt && !seenLines.has(txt)) {
+        seenLines.add(txt);
+        const remaining = MAX_TOTAL_CHARS - totalChars;
+        const capped = txt.slice(0, Math.min(MAX_NODE_CHARS, remaining));
+        transcriptLines.push(capped);
+        totalChars += capped.length;
+      }
+    }
+
+    for (const node of root.querySelectorAll('*')) {
+      if (node.shadowRoot) walk(node.shadowRoot);
+    }
+  };
+
+  walk(document);
+  return { tracks, transcript_lines: transcriptLines };
+}
+"""
+
+
+def _header_get(headers: dict[str, Any] | None, name: str) -> str | None:
+    if not headers:
+        return None
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target:
+            return str(value)
+    return None
+
+
+def _is_http_url(url: str) -> bool:
+    return urlparse(url).scheme.lower() in {"http", "https"}
+
+
+def _is_denied_mime(content_type: str) -> bool:
+    mime_base = (content_type or "").split(";", 1)[0].strip().lower()
+    return bool(mime_base) and any(mime_base.startswith(p) for p in DENIED_DOWNLOAD_MIME_PREFIXES)
+
+
+def _cleanup_download(download: Any) -> None:
+    """Remove a rejected Playwright download temp file cleanly."""
+    delete_fn = getattr(download, "delete", None)
+    if callable(delete_fn):
+        try:
+            delete_fn()
+            return
+        except Exception:
+            pass
+    cancel_fn = getattr(download, "cancel", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn()
+        except Exception:
+            pass
+
+
+def _sanitize_download_filename(name: str) -> str:
+    """Return a safe single-component filename free of traversal and reserved names."""
+    normalized = (name or "").replace("\\", "/")
+    base = Path(normalized).name
+    cleaned = _WINDOWS_RESERVED_FILENAME_RE.sub("", base)
+    cleaned = cleaned.strip(". ")
+    if not cleaned or cleaned in {".", ".."}:
+        return "download.bin"
+    if cleaned.split(".", 1)[0].strip().lower() in _WINDOWS_RESERVED_DEVICE_NAMES:
+        return f"dl-{cleaned}"
+    return cleaned
+
+
+def _decoded_url_path_ext(url: str) -> str:
+    """Iteratively percent-decode a URL path (up to 3 passes) and return its lowercase suffix."""
+    decoded = urlparse(url).path
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    return Path(decoded.rstrip(". ")).suffix.lower()
+
+
+def _decoded_filename_ext(name: str) -> str:
+    """Iteratively percent-decode a filename (up to 3 passes) and return its lowercase suffix."""
+    decoded = name
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    return Path(_sanitize_download_filename(decoded)).suffix.lower()
+
+
+def _parse_content_disposition_filename(header: str) -> str:
+    """Extract a filename from RFC 6266 / MIME Content-Disposition header value."""
+    if not header:
+        return ""
+    match_ext = _CONTENT_DISP_EXT_RE.search(header)
+    if match_ext:
+        raw = match_ext.group(1).strip().strip('"').strip("'")
+        decoded = unquote(raw)
+        if decoded:
+            return decoded
+    match_quoted = _CONTENT_DISP_QUOTED_RE.search(header)
+    if match_quoted:
+        return match_quoted.group(1).strip()
+    match_tok = _CONTENT_DISP_TOKEN_RE.search(header)
+    if match_tok:
+        return match_tok.group(1).strip().strip('"').strip("'")
+    return ""
+
+
+def _resolve_non_overwriting_path(
+    out_dir: Path, filename: str, content_bytes: bytes
+) -> tuple[Path, bool]:
+    """Return (target_path, reused) without overwriting distinct existing files."""
+    digest = hashlib.sha256(content_bytes).hexdigest()
+    candidate = out_dir / filename
+    if candidate.exists() or candidate.is_symlink():
+        if not candidate.is_symlink() and candidate.is_file():
+            existing_digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+            if existing_digest == digest:
+                return (candidate, True)
+        stem = Path(filename).stem
+        suffix = Path(filename).suffix
+        idx = 1
+        while True:
+            alt = out_dir / f"{stem}-{idx}{suffix}"
+            if not alt.exists() and not alt.is_symlink():
+                return (alt, False)
+            idx += 1
+    return (candidate, False)
 
 
 def session_file_for(profile: str) -> Path:
@@ -316,6 +610,7 @@ class BrowserController:
         policy: SecurityPolicy,
         confirm_fn: ConfirmCallback = native_oob_confirm,
         hmac_key: bytes | None = None,
+        login_only_mode: bool = False,
     ) -> None:
         self.profile = sanitize_profile_name(profile)
         self.contract = contract
@@ -328,6 +623,8 @@ class BrowserController:
         self.recorded_steps: list[dict[str, Any]] = []
         self.user_data_dir = profile_dir_for(self.profile)
         self.shutdown_event = threading.Event()
+        self._awaiting_human_login: bool = False
+        self._login_only_mode: bool = login_only_mode
 
         self._queue: queue.Queue[_ActorTask | None] = queue.Queue()
         self._ready = threading.Event()
@@ -365,6 +662,7 @@ class BrowserController:
                 user_data_dir=str(self.user_data_dir),
                 headless=self.headless,
                 service_workers="block",
+                accept_downloads=self.contract.allow_downloads,
             )
             self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
             self.context.on("page", self._on_new_page)
@@ -450,15 +748,85 @@ class BrowserController:
                 self.audit.record("session_stop", "ok", {"profile": self.profile})
             self.shutdown_event.set()
 
+    def _require_not_awaiting_login(self, action: str) -> dict[str, Any] | None:
+        if self._awaiting_human_login:
+            return {
+                "ok": False,
+                "code": 3,
+                "login_required": True,
+                "error": (
+                    "LOGIN_REQUIRED: Human authentication in progress. "
+                    "Complete login in the visible browser window, then run 'snapshot'."
+                ),
+            }
+        return None
+
+    def _is_auth_domain_url(self, url: str) -> bool:
+        return (
+            bool(self.contract.auth_domains)
+            and _is_http_url(url)
+            and is_domain_allowed(url, self.contract.auth_domains)
+        )
+
+    def _enter_login_handover(self, url: str, event: str, extra: dict[str, Any] | None = None) -> dict[str, Any]:
+        self._awaiting_human_login = True
+        self.refs.clear()
+        payload = {"url": url}
+        if extra:
+            payload.update(extra)
+        self.audit.record(event, "login_required", payload)
+        return {
+            "ok": False,
+            "code": 3,
+            "login_required": True,
+            "url": url,
+            "message": (
+                f"LOGIN_REQUIRED: Authentication required at {url}. "
+                "Complete login in the visible browser window, then run 'snapshot'."
+            ),
+        }
+
     def _route_guard(self, route: Any) -> None:
         request = route.request
         url = request.url
         resource_type = request.resource_type
         method = request.method.upper()
 
-        # 1. Domain allowlist across ALL resource types (blocks <img src="evil.com/?d=...">, WS, ping)
+        # 1. Blocked URL policy takes precedence over all allowlists
+        if is_blocked_url(url, self.contract.blocked_url_patterns):
+            self.audit.record(
+                "route_blocked_url",
+                "blocked",
+                {"method": method, "resource_type": resource_type, "url": url},
+            )
+            route.abort("blockedbyclient")
+            return
+
+        # 2. Mid-session SSO redirect trigger for top-level main-frame navigation
+        active_page = self.page if (self.page is not None and not self.page.is_closed()) else None
+        active_main_frame = getattr(active_page, "main_frame", None) if active_page is not None else None
+        try:
+            req_frame = getattr(request, "frame", None)
+        except Exception:
+            req_frame = None
+        is_nav_req = bool(getattr(request, "is_navigation_request", lambda: False)()) or (
+            resource_type == "document"
+        )
+        is_main_nav = is_nav_req and active_main_frame is not None and req_frame == active_main_frame
+        if is_main_nav and self._is_auth_domain_url(url):
+            if not self._awaiting_human_login:
+                self._awaiting_human_login = True
+                self.refs.clear()
+                self.audit.record("auth_handover_triggered", "ok", {"url": url})
+
+        # 3. Domain allowlist with role separation (domains / auth / embed / asset)
         if self.contract.domains:
+            in_auth_flow = self._login_only_mode or self._awaiting_human_login
             allowed_pool = list(self.contract.domains)
+            if in_auth_flow:
+                allowed_pool.extend(self.contract.auth_domains)
+            if resource_type in {"sub_frame", "xhr", "fetch", "image", "stylesheet", "font", "media", "script"}:
+                allowed_pool.extend(self.contract.embed_domains)
             if resource_type in {"image", "stylesheet", "font", "media", "script"}:
                 allowed_pool.extend(self.contract.asset_domains)
             if not is_domain_allowed(url, allowed_pool):
@@ -470,7 +838,7 @@ class BrowserController:
                 route.abort("blockedbyclient")
                 return
 
-        # 2. Taint egress inspection across URL query strings and request bodies
+        # 4. Taint egress inspection across URL query strings and request bodies
         post_data = request.post_data or ""
         taint_url = self.taint.check_egress(url, url)
         taint_body = self.taint.check_egress(post_data, url)
@@ -491,12 +859,42 @@ class BrowserController:
                 route.abort("blockedbyclient")
                 return
 
-        # 3. Effect-based write / beacon / WebSocket gate
+        # 5. Effect-based write / beacon / WebSocket gate
         is_write_action = (
             method in self.policy.read_only_blocked_methods
             or resource_type in {"ping", "websocket"}
         )
         if is_write_action:
+            in_auth_flow = self._login_only_mode or self._awaiting_human_login
+            is_auth_post = (
+                in_auth_flow
+                and method == "POST"
+                and (
+                    self._is_auth_domain_url(url)
+                    or (
+                        bool(self.contract.auth_callback_paths)
+                        and bool(self.contract.domains)
+                        and _is_http_url(url)
+                        and is_domain_allowed(url, self.contract.domains)
+                        and is_auth_callback_url(url, self.contract.auth_callback_paths)
+                    )
+                )
+            )
+            if is_auth_post:
+                self.audit.record("route_auth_post", "allowed", {"url": url})
+                route.continue_()
+                return
+
+            referer = _header_get(getattr(request, "headers", None), "referer")
+            if is_readonly_safe_post(url, method, resource_type, post_data, referer, self.contract):
+                self.audit.record(
+                    "route_readonly_post",
+                    "allowed",
+                    {"url": url, "resource_type": resource_type},
+                )
+                route.continue_()
+                return
+
             violation = self.contract.check_action("write")
             if violation:
                 self.audit.record(
@@ -551,9 +949,16 @@ class BrowserController:
         return None
 
     def _op_goto(self, url: str) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("goto")
+        if login_err:
+            return login_err
         err = self._check_contract("navigate")
         if err:
             return err
+        if is_blocked_url(url, self.contract.blocked_url_patterns):
+            msg = f"BLOCKED_URL_POLICY: '{url}' is blocked by contract."
+            self.audit.record("goto", "blocked_url", {"url": url})
+            return {"ok": False, "code": 2, "error": msg}
         if self.contract.domains and not is_domain_allowed(url, self.contract.domains):
             msg = f"BLOCKED_DOMAIN: '{url}' is outside allowed domains ({', '.join(self.contract.domains)})."
             self.audit.record("goto", "blocked_domain", {"url": url})
@@ -563,6 +968,13 @@ class BrowserController:
         self.refs.clear()
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
         page.wait_for_timeout(350)
+        if (
+            self._awaiting_human_login
+            or self._is_auth_domain_url(page.url)
+            or is_login_url(page.url, self.policy)
+        ):
+            return self._enter_login_handover(page.url, "goto")
+
         self.recorded_steps.append(
             {
                 "action": "goto",
@@ -578,6 +990,9 @@ class BrowserController:
         }
 
     def _op_back(self) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("back")
+        if login_err:
+            return login_err
         err = self._check_contract("navigate")
         if err:
             return err
@@ -607,6 +1022,9 @@ class BrowserController:
         return {"ok": True, "tabs": tabs}
 
     def _op_switch_tab(self, index: int) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("switch_tab")
+        if login_err:
+            return login_err
         err = self._check_contract("navigate")
         if err:
             return err
@@ -625,6 +1043,9 @@ class BrowserController:
         }
 
     def _op_scroll(self, direction: str = "down", amount: int = 600) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("scroll")
+        if login_err:
+            return login_err
         err = self._check_contract("read")
         if err:
             return err
@@ -647,6 +1068,9 @@ class BrowserController:
         return {"ok": True, **pos}
 
     def _op_press(self, key: str) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("press")
+        if login_err:
+            return login_err
         err = self._check_contract("click")
         if err:
             return err
@@ -660,6 +1084,9 @@ class BrowserController:
         return {"ok": True, "key": key, "url": page.url}
 
     def _op_wait(self, selector: str = "", timeout_ms: int = 5000) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("wait")
+        if login_err:
+            return login_err
         err = self._check_contract("read")
         if err:
             return err
@@ -674,6 +1101,9 @@ class BrowserController:
         return {"ok": True, "url": page.url}
 
     def _op_select(self, ref: str, value: str) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("select")
+        if login_err:
+            return login_err
         err = self._check_contract("fill")
         if err:
             return err
@@ -702,11 +1132,15 @@ class BrowserController:
         lines: list[str] = []
         ref_counter = 1
 
+        main_frame = getattr(page, "main_frame", None)
+        main_frame_ok = False
         for frame_idx, frame in enumerate(page.frames):
             try:
                 raw = frame.evaluate(SNAPSHOT_JS)
             except Exception:
                 continue
+            if frame is main_frame or (main_frame is None and frame_idx == 0):
+                main_frame_ok = True
             total_pw += int(raw.get("password_fields", 0))
             total_hidden += int(raw.get("hidden_skipped", 0))
             total_truncated += int(raw.get("truncated", 0))
@@ -733,10 +1167,13 @@ class BrowserController:
         except Exception:
             pass
 
-        is_auth_page = is_login_url(url, self.policy) or (
-            total_pw > 0 and (len(lines) <= 12 or is_login_text(page_text, self.policy))
+        is_auth_page = (
+            is_login_url(url, self.policy)
+            or self._is_auth_domain_url(url)
+            or (total_pw > 0 and (len(lines) <= 12 or is_login_text(page_text, self.policy)))
         )
         if is_auth_page:
+            self._awaiting_human_login = True
             self.refs.clear()
             self.audit.record(
                 "snapshot", "login_required", {"url": url, "password_fields": total_pw}
@@ -752,6 +1189,36 @@ class BrowserController:
                     "Pause and ask the user to log in manually in the visible browser window, then re-run 'snapshot'."
                 ),
             }
+
+        if self._awaiting_human_login:
+            on_target = _is_http_url(url) and (
+                not self.contract.domains or is_domain_allowed(url, self.contract.domains)
+            )
+            if not on_target or total_pw > 0 or not main_frame_ok:
+                self.refs.clear()
+                self.audit.record(
+                    "snapshot",
+                    "login_required",
+                    {
+                        "url": url,
+                        "password_fields": total_pw,
+                        "reason": "handover_incomplete",
+                        "main_frame_ok": main_frame_ok,
+                    },
+                )
+                return {
+                    "ok": False,
+                    "code": 3,
+                    "login_required": True,
+                    "url": url,
+                    "password_fields": total_pw,
+                    "message": (
+                        f"LOGIN_REQUIRED: Human authentication is not complete at {url}. "
+                        "Finish logging in on the target site in the visible browser window, then re-run 'snapshot'."
+                    ),
+                }
+            self._awaiting_human_login = False
+            self.audit.record("auth_handover_completed", "ok", {"url": url})
 
         notes: list[str] = []
         if total_pw > 0:
@@ -792,6 +1259,9 @@ class BrowserController:
         return target_frame.locator(selector).first
 
     def _op_click(self, ref: str) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("click")
+        if login_err:
+            return login_err
         err = self._check_contract("click")
         if err:
             return err
@@ -807,6 +1277,7 @@ class BrowserController:
             snap_aria=el.get("aria_label", ""),
             snap_title=el.get("title", ""),
             ref_label=ref,
+            frame_url=str(el.get("frame_url") or ""),
         )
 
     def _click_locator(
@@ -817,11 +1288,28 @@ class BrowserController:
         snap_aria: str,
         snap_title: str,
         ref_label: str,
+        frame_url: str = "",
     ) -> dict[str, Any]:
         page = self._active_page()
         live_meta = locator.evaluate(LIVE_ELEMENT_META_JS, timeout=5000)
         if live_meta.get("type") == "password":
             return {"ok": False, "code": 3, "error": "BLOCKED_PASSWORD_FIELD: Cannot click password input."}
+
+        raw_href = str(live_meta.get("href") or "").strip()
+        if raw_href:
+            base_url = frame_url or page.url
+            resolved_href = urljoin(base_url, raw_href)
+            if is_blocked_url(resolved_href, self.contract.blocked_url_patterns):
+                self.audit.record(
+                    "click",
+                    "blocked_url",
+                    {"ref": ref_label, "href": resolved_href, "url": page.url},
+                )
+                return {
+                    "ok": False,
+                    "code": 2,
+                    "error": f"BLOCKED_URL_POLICY: Link target '{resolved_href}' is blocked by contract.",
+                }
 
         kw_snap = match_high_risk_keyword(snap_text, snap_aria, snap_title, self.policy)
         kw_live = match_high_risk_keyword(
@@ -875,6 +1363,13 @@ class BrowserController:
         if active.url != pre_url:
             self.refs.clear()
 
+        if (
+            self._awaiting_human_login
+            or self._is_auth_domain_url(active.url)
+            or is_login_url(active.url, self.policy)
+        ):
+            return self._enter_login_handover(active.url, "click", {"ref": ref_label})
+
         self.recorded_steps.append(
             {
                 "action": "click",
@@ -891,6 +1386,9 @@ class BrowserController:
         }
 
     def _op_fill(self, ref: str, value: str) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("fill")
+        if login_err:
+            return login_err
         err = self._check_contract("fill")
         if err:
             return err
@@ -955,6 +1453,9 @@ class BrowserController:
         return {"ok": True, "ref": ref_label}
 
     def _op_text(self, max_chars: int = 12000) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("text")
+        if login_err:
+            return login_err
         err = self._check_contract("read")
         if err:
             return err
@@ -986,7 +1487,706 @@ class BrowserController:
             "injection_warnings": warnings,
         }
 
+    def _safe_request_get(
+        self,
+        url: str,
+        allowed_domains: list[str],
+        timeout: int = 30000,
+        max_hops: int = 5,
+    ) -> tuple[Any | None, str, str | None]:
+        """Issue GET with max_redirects=0 and validate every hop before following."""
+        current_url = url
+        for hop in range(max_hops + 1):
+            if (
+                not _is_http_url(current_url)
+                or (allowed_domains and not is_domain_allowed(current_url, allowed_domains))
+                or is_blocked_url(current_url, self.contract.blocked_url_patterns)
+            ):
+                return (
+                    None,
+                    current_url,
+                    f"BLOCKED_DOMAIN: URL '{current_url}' is not permitted by contract.",
+                )
+            ext = _decoded_url_path_ext(current_url)
+            if ext in DENIED_DOWNLOAD_EXTENSIONS:
+                return (
+                    None,
+                    current_url,
+                    f"BLOCKED_DOWNLOAD_FILE: Extension '{ext}' is explicitly prohibited.",
+                )
+
+            resp = self.context.request.get(current_url, timeout=timeout, max_redirects=0)
+            resp_url = str(getattr(resp, "url", "") or current_url)
+            if (
+                not _is_http_url(resp_url)
+                or (allowed_domains and not is_domain_allowed(resp_url, allowed_domains))
+                or is_blocked_url(resp_url, self.contract.blocked_url_patterns)
+            ):
+                dispose_fn = getattr(resp, "dispose", None)
+                if callable(dispose_fn):
+                    dispose_fn()
+                return (
+                    None,
+                    resp_url,
+                    f"BLOCKED_DOMAIN: Response URL '{resp_url}' is not permitted by contract.",
+                )
+            resp_ext = _decoded_url_path_ext(resp_url)
+            if resp_ext in DENIED_DOWNLOAD_EXTENSIONS:
+                dispose_fn = getattr(resp, "dispose", None)
+                if callable(dispose_fn):
+                    dispose_fn()
+                return (
+                    None,
+                    resp_url,
+                    f"BLOCKED_DOWNLOAD_FILE: Extension '{resp_ext}' is explicitly prohibited.",
+                )
+
+            status = int(getattr(resp, "status", 200))
+            if status in {301, 302, 303, 307, 308}:
+                location = _header_get(getattr(resp, "headers", None), "location")
+                dispose_fn = getattr(resp, "dispose", None)
+                if callable(dispose_fn):
+                    dispose_fn()
+                if not location:
+                    return (None, resp_url, "BLOCKED_REDIRECT: Redirect missing Location header.")
+                if hop >= max_hops:
+                    return (None, resp_url, f"TOO_MANY_REDIRECTS: Exceeded {max_hops} hops.")
+                current_url = urljoin(resp_url, location.strip())
+                continue
+
+            return (resp, resp_url, None)
+
+        return (None, current_url, f"TOO_MANY_REDIRECTS: Exceeded {max_hops} hops.")
+
+    def _op_download(
+        self, url: str = "", ref: str = "", out_dir: str = "", filename: str = ""
+    ) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("download")
+        if login_err:
+            return login_err
+        err = self._check_contract("read")
+        if err:
+            return err
+        if not self.contract.allow_downloads:
+            msg = "CONTRACT_DENIED: Downloads are disabled by task contract."
+            self.audit.record("download", "contract_denied", {"reason": msg})
+            return {"ok": False, "code": 4, "error": msg}
+
+        default_root = STATE_HOME / "downloads" / self.profile
+        target_dir = Path(out_dir).expanduser() if out_dir else default_root
+        allowed_roots = (
+            self.contract.allowed_download_roots
+            if self.contract.allowed_download_roots
+            else [str(default_root)]
+        )
+        if not is_download_path_allowed(target_dir, allowed_roots):
+            msg = f"BLOCKED_DOWNLOAD_ROOT: '{target_dir}' is outside allowed download roots."
+            self.audit.record("download", "blocked_root", {"out_dir": str(target_dir)})
+            return {"ok": False, "code": 2, "error": msg}
+
+        page = self._active_page()
+        locator: Any = None
+        el: dict[str, Any] = {}
+        ref_meta: dict[str, Any] = {}
+        base_url = page.url
+        if ref:
+            found_el = self.refs.get(ref)
+            if not found_el:
+                return {
+                    "ok": False,
+                    "code": 1,
+                    "error": f"Unknown or stale ref '{ref}'. Run 'snapshot' first.",
+                }
+            el = found_el
+            base_url = str(el.get("frame_url") or page.url)
+            locator = self._locate_ref(el)
+            ref_meta = locator.evaluate(LIVE_ELEMENT_META_JS, timeout=5000)
+            raw_href = str(ref_meta.get("href") or "").strip()
+            target_url = urljoin(base_url, raw_href) if raw_href else ""
+        else:
+            target_url = url.strip()
+
+        if not target_url:
+            return {"ok": False, "code": 1, "error": "Missing download URL or link href."}
+
+        if (
+            not _is_http_url(target_url)
+            or (self.contract.domains and not is_domain_allowed(target_url, self.contract.domains))
+            or is_blocked_url(target_url, self.contract.blocked_url_patterns)
+        ):
+            msg = f"BLOCKED_DOMAIN: Download URL '{target_url}' is not permitted by contract."
+            self.audit.record("download", "blocked_url", {"url": target_url})
+            return {"ok": False, "code": 2, "error": msg}
+
+        target_ext = _decoded_url_path_ext(target_url)
+        if target_ext in DENIED_DOWNLOAD_EXTENSIONS:
+            msg = f"BLOCKED_DOWNLOAD_FILE: Extension '{target_ext}' is explicitly prohibited."
+            self.audit.record("download", "blocked_file", {"url": target_url, "reason": msg})
+            return {"ok": False, "code": 2, "error": msg}
+
+        resp, final_url, req_err = self._safe_request_get(
+            target_url, self.contract.domains, timeout=30000, max_hops=5
+        )
+        if req_err or resp is None:
+            event_outcome = "blocked_file" if (req_err or "").startswith("BLOCKED_DOWNLOAD_FILE") else "blocked_redirect"
+            self.audit.record(
+                "download",
+                event_outcome,
+                {"url": target_url, "final_url": final_url, "reason": req_err or "request_failed"},
+            )
+            return {"ok": False, "code": 2, "error": req_err or "BLOCKED_DOMAIN: Download blocked."}
+
+        data = b""
+        content_type = ""
+        content_disp = ""
+        is_ref_html_fallback = False
+        try:
+            headers = getattr(resp, "headers", None) or {}
+            content_type = _header_get(headers, "content-type") or ""
+            content_disp = _header_get(headers, "content-disposition") or ""
+            content_length_raw = _header_get(headers, "content-length")
+
+            if not getattr(resp, "ok", True):
+                status = getattr(resp, "status", "error")
+                return {"ok": False, "code": 1, "error": f"Download request failed with HTTP {status}."}
+
+            if content_length_raw:
+                try:
+                    if int(content_length_raw) > MAX_DOWNLOAD_BYTES:
+                        self.audit.record(
+                            "download",
+                            "blocked_size",
+                            {"url": final_url, "content_length": content_length_raw},
+                        )
+                        return {
+                            "ok": False,
+                            "code": 2,
+                            "error": f"DOWNLOAD_TOO_LARGE: Exceeds limit ({MAX_DOWNLOAD_BYTES} bytes).",
+                        }
+                except ValueError:
+                    pass
+
+            if _is_denied_mime(content_type):
+                mime_base = content_type.split(";", 1)[0].strip().lower()
+                reason = f"DOWNLOAD_MIME_DENIED: Content type '{mime_base}' is explicitly prohibited."
+                self.audit.record(
+                    "download",
+                    "blocked_file",
+                    {"url": target_url, "final_url": final_url, "content_type": content_type, "reason": reason},
+                )
+                return {"ok": False, "code": 2, "error": f"BLOCKED_DOWNLOAD_FILE: {reason}"}
+
+            mime_base = content_type.split(";", 1)[0].strip().lower()
+            is_ref_html_fallback = locator is not None and mime_base == "text/html"
+            if not is_ref_html_fallback:
+                disp_name = _parse_content_disposition_filename(content_disp)
+                server_ext_checks = [
+                    ("content_disposition", disp_name, _decoded_filename_ext(disp_name))
+                    if disp_name
+                    else ("content_disposition", "", ""),
+                    ("final_url", final_url, _decoded_url_path_ext(final_url)),
+                ]
+                for source_label, source_val, source_ext in server_ext_checks:
+                    if source_ext in DENIED_DOWNLOAD_EXTENSIONS:
+                        reason = f"DOWNLOAD_EXT_DENIED: Extension '{source_ext}' is explicitly prohibited."
+                        self.audit.record(
+                            "download",
+                            "blocked_file",
+                            {
+                                "url": target_url,
+                                "final_url": final_url,
+                                "source": source_label,
+                                "source_value": source_val,
+                                "content_type": content_type,
+                                "reason": reason,
+                            },
+                        )
+                        return {"ok": False, "code": 2, "error": f"BLOCKED_DOWNLOAD_FILE: {reason}"}
+
+                candidate_name = _sanitize_download_filename(
+                    filename.strip()
+                    or disp_name
+                    or unquote(Path(urlparse(final_url).path).name)
+                )
+                allowed, reason = is_download_file_allowed(
+                    candidate_name, content_type, self.contract.allowed_download_extensions
+                )
+                if not allowed:
+                    self.audit.record(
+                        "download",
+                        "blocked_file",
+                        {
+                            "url": target_url,
+                            "final_url": final_url,
+                            "filename": candidate_name,
+                            "content_type": content_type,
+                            "reason": reason,
+                        },
+                    )
+                    return {"ok": False, "code": 2, "error": f"BLOCKED_DOWNLOAD_FILE: {reason}"}
+                data = resp.body()
+        finally:
+            dispose_fn = getattr(resp, "dispose", None)
+            if callable(dispose_fn):
+                dispose_fn()
+
+        if not is_ref_html_fallback and len(data) > MAX_DOWNLOAD_BYTES:
+            self.audit.record("download", "blocked_size", {"url": final_url, "bytes": len(data)})
+            return {
+                "ok": False,
+                "code": 2,
+                "error": f"DOWNLOAD_TOO_LARGE: Exceeds limit ({MAX_DOWNLOAD_BYTES} bytes).",
+            }
+
+        # Fallback for HTML viewer links that trigger a browser download on click
+        if is_ref_html_fallback:
+            live_meta = locator.evaluate(LIVE_ELEMENT_META_JS, timeout=5000)
+            live_raw_href = str(live_meta.get("href") or "").strip()
+            if live_raw_href:
+                live_resolved_href = urljoin(base_url, live_raw_href)
+                if (
+                    not _is_http_url(live_resolved_href)
+                    or (self.contract.domains and not is_domain_allowed(live_resolved_href, self.contract.domains))
+                    or is_blocked_url(live_resolved_href, self.contract.blocked_url_patterns)
+                ):
+                    msg = f"BLOCKED_URL_POLICY: Fallback link target '{live_resolved_href}' is blocked by contract."
+                    self.audit.record(
+                        "download",
+                        "blocked_url",
+                        {"ref": ref, "href": live_resolved_href, "url": base_url},
+                    )
+                    return {"ok": False, "code": 2, "error": msg}
+
+            kw_snap = match_high_risk_keyword(
+                str(el.get("text") or ""),
+                str(el.get("aria_label") or ""),
+                str(el.get("title") or ""),
+                self.policy,
+            )
+            kw_live = match_high_risk_keyword(
+                str(live_meta.get("text") or ""),
+                str(live_meta.get("aria_label") or ""),
+                str(live_meta.get("title") or ""),
+                self.policy,
+            )
+            matched_kw = kw_live or kw_snap
+            if matched_kw:
+                msg = f"BLOCKED_HIGH_RISK: Refusing fallback download click matching keyword '{matched_kw}'."
+                self.audit.record("download", "blocked_high_risk", {"ref": ref, "keyword": matched_kw})
+                return {"ok": False, "code": 2, "error": msg}
+
+            if not hasattr(page, "expect_download"):
+                reason = "DOWNLOAD_EXT_DENIED: HTML response is not an allowlisted download."
+                self.audit.record("download", "blocked_file", {"url": final_url, "reason": reason})
+                return {"ok": False, "code": 2, "error": f"BLOCKED_DOWNLOAD_FILE: {reason}"}
+
+            dl: Any = None
+            try:
+                with page.expect_download(timeout=10000) as dl_info:
+                    locator.click(timeout=10000)
+                dl = dl_info.value
+            except Exception as exc:
+                active = self._active_page()
+                if (
+                    self._awaiting_human_login
+                    or self._is_auth_domain_url(active.url)
+                    or is_login_url(active.url, self.policy)
+                ):
+                    return self._enter_login_handover(active.url, "download", {"ref": ref})
+                return {"ok": False, "code": 1, "error": f"Download fallback failed: {exc}"}
+
+            active = self._active_page()
+            if (
+                self._awaiting_human_login
+                or self._is_auth_domain_url(active.url)
+                or is_login_url(active.url, self.policy)
+            ):
+                _cleanup_download(dl)
+                return self._enter_login_handover(active.url, "download", {"ref": ref})
+
+            dl_url = str(getattr(dl, "url", "") or final_url)
+            dl_url_ext = _decoded_url_path_ext(dl_url)
+            if (
+                not _is_http_url(dl_url)
+                or (self.contract.domains and not is_domain_allowed(dl_url, self.contract.domains))
+                or is_blocked_url(dl_url, self.contract.blocked_url_patterns)
+            ):
+                _cleanup_download(dl)
+                self.audit.record(
+                    "download",
+                    "blocked_url",
+                    {"ref": ref, "url": target_url, "dl_url": dl_url},
+                )
+                return {
+                    "ok": False,
+                    "code": 2,
+                    "error": f"BLOCKED_DOMAIN: Triggered download URL '{dl_url}' is disallowed.",
+                }
+            if dl_url_ext in DENIED_DOWNLOAD_EXTENSIONS:
+                _cleanup_download(dl)
+                reason = f"DOWNLOAD_EXT_DENIED: Extension '{dl_url_ext}' is explicitly prohibited."
+                self.audit.record(
+                    "download",
+                    "blocked_file",
+                    {"ref": ref, "url": target_url, "dl_url": dl_url, "reason": reason},
+                )
+                return {
+                    "ok": False,
+                    "code": 2,
+                    "error": f"BLOCKED_DOWNLOAD_FILE: {reason}",
+                }
+
+            suggested = str(getattr(dl, "suggested_filename", "") or "")
+            if suggested:
+                suggested_ext = _decoded_filename_ext(suggested)
+                if suggested_ext in DENIED_DOWNLOAD_EXTENSIONS:
+                    suggested_clean = _sanitize_download_filename(suggested)
+                    _cleanup_download(dl)
+                    reason = f"DOWNLOAD_EXT_DENIED: Extension '{suggested_ext}' is explicitly prohibited."
+                    self.audit.record(
+                        "download",
+                        "blocked_file",
+                        {
+                            "ref": ref,
+                            "url": target_url,
+                            "dl_url": dl_url,
+                            "suggested_filename": suggested_clean,
+                            "reason": reason,
+                        },
+                    )
+                    return {
+                        "ok": False,
+                        "code": 2,
+                        "error": f"BLOCKED_DOWNLOAD_FILE: {reason}",
+                    }
+
+            raw_name = (
+                filename.strip()
+                or suggested
+                or unquote(Path(urlparse(dl_url).path).name)
+            )
+            clean_name = _sanitize_download_filename(raw_name)
+            allowed, reason = is_download_file_allowed(
+                clean_name, "", self.contract.allowed_download_extensions
+            )
+            if not allowed:
+                _cleanup_download(dl)
+                self.audit.record(
+                    "download",
+                    "blocked_file",
+                    {
+                        "ref": ref,
+                        "url": target_url,
+                        "dl_url": dl_url,
+                        "filename": clean_name,
+                        "reason": reason,
+                    },
+                )
+                return {"ok": False, "code": 2, "error": f"BLOCKED_DOWNLOAD_FILE: {reason}"}
+
+            tmp_path = Path(dl.path())
+            tmp_size = tmp_path.stat().st_size
+            if tmp_size > MAX_DOWNLOAD_BYTES:
+                _cleanup_download(dl)
+                self.audit.record(
+                    "download",
+                    "blocked_size",
+                    {"ref": ref, "url": target_url, "dl_url": dl_url, "bytes": tmp_size},
+                )
+                return {
+                    "ok": False,
+                    "code": 2,
+                    "error": f"DOWNLOAD_TOO_LARGE: Exceeds limit ({MAX_DOWNLOAD_BYTES} bytes).",
+                }
+            data = tmp_path.read_bytes()
+            final_url = dl_url
+            content_disp = f'attachment; filename="{clean_name}"'
+            content_type = ""
+
+        raw_name = (
+            filename.strip()
+            or _parse_content_disposition_filename(content_disp)
+            or unquote(Path(urlparse(final_url).path).name)
+        )
+        clean_name = _sanitize_download_filename(raw_name)
+        allowed, reason = is_download_file_allowed(
+            clean_name, content_type, self.contract.allowed_download_extensions
+        )
+        if not allowed:
+            self.audit.record(
+                "download",
+                "blocked_file",
+                {
+                    "url": target_url,
+                    "final_url": final_url,
+                    "filename": clean_name,
+                    "content_type": content_type,
+                    "reason": reason,
+                },
+            )
+            return {"ok": False, "code": 2, "error": f"BLOCKED_DOWNLOAD_FILE: {reason}"}
+
+        resolved_dir = target_dir.resolve()
+        if not is_download_path_allowed(resolved_dir, allowed_roots):
+            msg = f"BLOCKED_DOWNLOAD_ROOT: '{resolved_dir}' is outside allowed download roots."
+            self.audit.record("download", "blocked_root", {"out_dir": str(resolved_dir)})
+            return {"ok": False, "code": 2, "error": msg}
+
+        resolved_dir.mkdir(parents=True, exist_ok=True)
+        dest, reused = _resolve_non_overwriting_path(resolved_dir, clean_name, data)
+        digest = hashlib.sha256(data).hexdigest()
+        if not reused:
+            if not dest.resolve().is_relative_to(resolved_dir):
+                msg = f"BLOCKED_DOWNLOAD_ROOT: '{dest}' resolves outside allowed download roots."
+                self.audit.record("download", "blocked_root", {"path": str(dest)})
+                return {"ok": False, "code": 2, "error": msg}
+            dest.write_bytes(data)
+
+        self.audit.record(
+            "download",
+            "ok",
+            {
+                "url": target_url,
+                "final_url": final_url,
+                "path": str(dest),
+                "bytes": len(data),
+                "sha256": digest,
+                "reused": reused,
+            },
+        )
+        return {
+            "ok": True,
+            "path": str(dest),
+            "filename": dest.name,
+            "bytes": len(data),
+            "sha256": digest,
+            "reused": reused,
+            "url": final_url,
+        }
+
+    def _op_links(self) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("links")
+        if login_err:
+            return login_err
+        err = self._check_contract("read")
+        if err:
+            return err
+
+        page = self._active_page()
+        url = page.url
+        raw_sections = page.evaluate(LINKS_JS) or []
+        redacted_sections: list[dict[str, Any]] = []
+        raw_texts: list[str] = []
+
+        for sec in raw_sections:
+            sec_title = str(sec.get("title", ""))
+            sec_summary = str(sec.get("summary", ""))
+            raw_texts.extend([sec_title, sec_summary])
+            items_out: list[dict[str, str]] = []
+            for item in sec.get("items") or []:
+                item_title = str(item.get("title", ""))
+                item_href = str(item.get("href", ""))
+                raw_texts.extend([item_title, item_href])
+                items_out.append(
+                    {
+                        "title": redact_text(item_title, self.policy),
+                        "href": redact_text(item_href, self.policy),
+                        "activity_type": redact_text(str(item.get("activity_type", "")), self.policy),
+                        "type_hint": redact_text(str(item.get("type_hint", "")), self.policy),
+                    }
+                )
+            redacted_sections.append(
+                {
+                    "index": int(sec.get("index", len(redacted_sections))),
+                    "title": redact_text(sec_title, self.policy),
+                    "summary": redact_text(sec_summary, self.policy),
+                    "items": items_out,
+                }
+            )
+
+        self.taint.observe("\n".join(raw_texts), url, self.policy)
+        serialized = json.dumps(redacted_sections, ensure_ascii=False, indent=2)
+        warnings = detect_prompt_injection(serialized, self.policy)
+        framed = wrap_untrusted_content(serialized, url, warnings=warnings)
+        self.audit.record(
+            "links",
+            "ok",
+            {"url": url, "sections": len(redacted_sections), "injection_warnings": len(warnings)},
+        )
+        return {
+            "ok": True,
+            "url": url,
+            "title": redact_text(page.title(), self.policy),
+            "sections": redacted_sections,
+            "framed_json": framed,
+            "injection_warnings": warnings,
+        }
+
+    def _op_captions(self) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("captions")
+        if login_err:
+            return login_err
+        err = self._check_contract("read")
+        if err:
+            return err
+
+        page = self._active_page()
+        url = page.url
+        caption_domains = list(self.contract.domains) + list(self.contract.embed_domains)
+        sources: list[dict[str, str]] = []
+        raw_chunks: list[str] = []
+
+        for frame in page.frames:
+            try:
+                payload = frame.evaluate(CAPTIONS_JS) or {}
+            except Exception:
+                continue
+            frame_url = getattr(frame, "url", url) or url
+
+            for track in payload.get("tracks") or []:
+                raw_src = str(track.get("src", "")).strip()
+                if not raw_src:
+                    continue
+                track_url = urljoin(frame_url, raw_src)
+                if (
+                    not _is_http_url(track_url)
+                    or (caption_domains and not is_domain_allowed(track_url, caption_domains))
+                    or is_blocked_url(track_url, self.contract.blocked_url_patterns)
+                ):
+                    continue
+                track_ext = _decoded_url_path_ext(track_url)
+                if track_ext in DENIED_DOWNLOAD_EXTENSIONS:
+                    continue
+                try:
+                    resp, final_track_url, req_err = self._safe_request_get(
+                        track_url, caption_domains, timeout=15000, max_hops=5
+                    )
+                except Exception:
+                    continue
+                if req_err or resp is None:
+                    continue
+                try:
+                    headers = getattr(resp, "headers", None) or {}
+                    content_length_raw = _header_get(headers, "content-length")
+                    if not getattr(resp, "ok", True):
+                        continue
+                    if content_length_raw:
+                        try:
+                            if int(content_length_raw) > MAX_CAPTION_BYTES:
+                                continue
+                        except ValueError:
+                            pass
+                    raw_ctype = _header_get(headers, "content-type") or ""
+                    ctype = raw_ctype.split(";", 1)[0].strip().lower()
+                    if _is_denied_mime(raw_ctype):
+                        continue
+                    final_ext = _decoded_url_path_ext(final_track_url)
+                    if final_ext in DENIED_DOWNLOAD_EXTENSIONS:
+                        continue
+                    is_caption_type = ctype in {"text/vtt", "text/plain", "application/x-subrip"} or (
+                        final_ext in {".vtt", ".srt"}
+                    )
+                    if not is_caption_type:
+                        continue
+                    body_bytes = resp.body()
+                    if len(body_bytes) > MAX_CAPTION_BYTES:
+                        continue
+                    text_body = body_bytes.decode("utf-8", errors="replace").strip()
+                finally:
+                    dispose_fn = getattr(resp, "dispose", None)
+                    if callable(dispose_fn):
+                        dispose_fn()
+
+                if text_body:
+                    raw_chunks.append(text_body)
+                    sources.append(
+                        {
+                            "type": "track",
+                            "src": redact_text(final_track_url, self.policy),
+                            "label": redact_text(str(track.get("label", "")), self.policy),
+                            "srclang": redact_text(str(track.get("srclang", "")), self.policy),
+                            "kind": redact_text(str(track.get("kind", "captions")), self.policy),
+                        }
+                    )
+
+            lines = [str(ln).strip() for ln in (payload.get("transcript_lines") or []) if str(ln).strip()]
+            if lines:
+                raw_chunks.append("\n".join(lines))
+                sources.append(
+                    {
+                        "type": "transcript",
+                        "src": redact_text(frame_url, self.policy),
+                        "label": "Visible transcript",
+                        "srclang": "",
+                        "kind": "transcript",
+                    }
+                )
+
+        if not raw_chunks:
+            self.audit.record("captions", "not_found", {"url": url})
+            return {
+                "ok": True,
+                "found": False,
+                "url": url,
+                "hint": (
+                    "No visible transcript or caption track detected. Check 'snapshot' for a "
+                    "collapsed Transcript button, or use manual-viewing "
+                    "'scripts/moodle/lecture_transcribe.py' while watching."
+                ),
+            }
+
+        combined = "\n\n".join(raw_chunks)
+        self.taint.observe(combined, url, self.policy)
+        redacted = redact_text(combined, self.policy)
+        warnings = detect_prompt_injection(redacted, self.policy)
+        framed = wrap_untrusted_content(redacted, url, warnings=warnings)
+        self.audit.record(
+            "captions",
+            "ok",
+            {"url": url, "sources": len(sources), "injection_warnings": len(warnings)},
+        )
+        return {
+            "ok": True,
+            "found": True,
+            "url": url,
+            "sources": sources,
+            "framed_captions": framed,
+            "injection_warnings": warnings,
+        }
+
+    def _op_login_goto(self, url: str) -> dict[str, Any]:
+        page = self._active_page()
+        page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        return {"ok": True, "url": page.url}
+
+    def _op_login_status(self) -> dict[str, Any]:
+        open_pages = [p for p in self.context.pages if not p.is_closed()]
+        if not open_pages:
+            return {"ok": True, "closed": True, "authenticated": False, "url": ""}
+        page = self._active_page()
+        url = page.url
+        on_target = _is_http_url(url) and (
+            not self.contract.domains or is_domain_allowed(url, self.contract.domains)
+        )
+        on_auth = self._is_auth_domain_url(url) or is_login_url(url, self.policy)
+        pw_count = 0
+        if on_target and not on_auth:
+            try:
+                snap = page.evaluate(SNAPSHOT_JS) or {}
+                pw_count = int(snap.get("password_fields", 0))
+            except Exception:
+                pw_count = 1
+        authenticated = on_target and not on_auth and pw_count == 0
+        return {"ok": True, "closed": False, "authenticated": authenticated, "url": url}
+
+    def _op_login_complete(self, url: str) -> dict[str, Any]:
+        self.audit.record("human_login_ok", "ok", {"profile": self.profile, "url": url})
+        return {"ok": True, "profile": self.profile, "url": url}
+
     def _op_save_recipe(self, path: str, redact_inputs: bool = True) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("save_recipe")
+        if login_err:
+            return login_err
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
         sanitized_steps: list[dict[str, Any]] = []
@@ -1009,6 +2209,9 @@ class BrowserController:
         return {"ok": True, "path": str(out), "steps": len(sanitized_steps)}
 
     def _op_replay(self, path: str, variables: dict[str, str] | None = None) -> dict[str, Any]:
+        login_err = self._require_not_awaiting_login("replay")
+        if login_err:
+            return login_err
         recipe_path = Path(path)
         if not recipe_path.exists():
             return {"ok": False, "code": 1, "error": f"Recipe not found: {path}"}
@@ -1089,6 +2292,13 @@ def _build_contract_from_args(args: argparse.Namespace) -> TaskContract:
             )
         contract.confirm_writes = False
         contract.confirm_writes_mode = "none"
+    if getattr(args, "no_downloads", False):
+        contract.allow_downloads = False
+    cli_download_roots = getattr(args, "download_root", []) or []
+    if cli_download_roots:
+        contract.allowed_download_roots = narrow_download_roots(
+            contract.allowed_download_roots, list(cli_download_roots)
+        )
     return contract
 
 
@@ -1156,6 +2366,18 @@ def run_daemon(args: argparse.Namespace) -> int:
                 res = controller.invoke("fill", payload["ref"], payload["value"])
             elif self.path == "/text":
                 res = controller.invoke("text", int(payload.get("max_chars", 12000)))
+            elif self.path == "/download":
+                res = controller.invoke(
+                    "download",
+                    str(payload.get("url", "")),
+                    str(payload.get("ref", "")),
+                    str(payload.get("out_dir", "")),
+                    str(payload.get("filename", "")),
+                )
+            elif self.path == "/links":
+                res = controller.invoke("links")
+            elif self.path == "/captions":
+                res = controller.invoke("captions")
             elif self.path == "/save-recipe":
                 res = controller.invoke(
                     "save_recipe", payload["path"], bool(payload.get("redact_inputs", True))
@@ -1250,6 +2472,10 @@ def cmd_start(args: argparse.Namespace, quiet: bool = False) -> int:
         cmd.extend(["--ttl", str(args.ttl)])
     if args.no_confirm_writes:
         cmd.append("--no-confirm-writes")
+    if getattr(args, "no_downloads", False):
+        cmd.append("--no-downloads")
+    for root in getattr(args, "download_root", []) or []:
+        cmd.extend(["--download-root", str(root)])
     if args.headless:
         cmd.append("--headless")
 
@@ -1278,6 +2504,71 @@ def cmd_start(args: argparse.Namespace, quiet: bool = False) -> int:
     return 1
 
 
+def cmd_login(args: argparse.Namespace) -> int:
+    """Open a visible human-only browser window for interactive SSO login."""
+    if getattr(args, "headless", False):
+        err = {"ok": False, "code": 2, "error": "Human login requires a visible browser window (--headless is not allowed)."}
+        print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    contract_ns = argparse.Namespace(
+        contract=args.contract,
+        allow_domains="",
+        read_only=False,
+        ephemeral=False,
+        ttl=None,
+        no_confirm_writes=False,
+        no_downloads=False,
+        download_root=[],
+    )
+    try:
+        contract = _build_contract_from_args(contract_ns)
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "code": 2, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    login_pool = list(contract.domains) + list(contract.auth_domains)
+    if (
+        not _is_http_url(args.url)
+        or (contract.domains and not is_domain_allowed(args.url, login_pool))
+        or is_blocked_url(args.url, contract.blocked_url_patterns)
+    ):
+        err = {"ok": False, "code": 2, "error": f"BLOCKED_URL: Login URL '{args.url}' is not permitted by contract."}
+        print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    policy = SecurityPolicy.from_yaml(Path(args.rules))
+    controller = BrowserController(
+        profile=args.profile,
+        contract=contract,
+        headless=False,
+        policy=policy,
+        login_only_mode=True,
+    )
+    deadline = time.monotonic() + max(1, int(args.timeout))
+    try:
+        controller.invoke("login_goto", args.url)
+        while time.monotonic() < deadline:
+            status = controller.invoke("login_status")
+            if status.get("closed"):
+                err = {"ok": False, "code": 3, "error": "Browser window closed before login completed."}
+                print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
+                return 3
+            if status.get("authenticated"):
+                time.sleep(2.0)
+                final_url = str(status.get("url", ""))
+                controller.invoke("login_complete", final_url)
+                print(json.dumps({"ok": True, "profile": controller.profile, "url": final_url}, ensure_ascii=False))
+                return 0
+            time.sleep(0.5)
+    finally:
+        controller.request_shutdown()
+
+    err = {"ok": False, "code": 3, "error": f"Login timed out after {args.timeout}s."}
+    print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
+    return 3
+
+
 def _add_session_flags(parser: argparse.ArgumentParser, include_profile_required: bool = False) -> None:
     parser.add_argument("--profile", default="default", required=include_profile_required)
     parser.add_argument("--contract", default="", help="Path to YAML task contract.")
@@ -1290,11 +2581,29 @@ def _add_session_flags(parser: argparse.ArgumentParser, include_profile_required
         action="store_true",
         help="Disable OOB confirmation for non-keyword write requests (rejected if contract requires it).",
     )
+    parser.add_argument(
+        "--no-downloads",
+        action="store_true",
+        help="Disable file downloads for this session (narrowing only).",
+    )
+    parser.add_argument(
+        "--download-root",
+        action="append",
+        default=[],
+        help="Restrict allowed download root directory (repeatable; narrowing only).",
+    )
     parser.add_argument("--headless", action="store_true", help="Run headless (OOB GUI may fail closed).")
     parser.add_argument("--rules", default=str(DEFAULT_RULES_PATH), help="Path to rules.yaml.")
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
     parser = argparse.ArgumentParser(
         prog="safe_browser.py",
         description="PassGuard Web Agent: isolated, credential-safe browser CLI.",
@@ -1356,6 +2665,29 @@ def main() -> int:
     p_text.add_argument("--profile", default="default")
     p_text.add_argument("--max-chars", type=int, default=12000)
 
+    p_login = sub.add_parser("login", help="Open a visible browser window for human-only SSO login.")
+    p_login.add_argument("--profile", default="default")
+    p_login.add_argument("--contract", required=True, help="Path to YAML task contract.")
+    p_login.add_argument("--url", required=True, help="Initial login URL.")
+    p_login.add_argument("--timeout", type=int, default=300, help="Timeout in seconds.")
+    p_login.add_argument("--rules", default=str(DEFAULT_RULES_PATH), help="Path to rules.yaml.")
+    p_login.add_argument("--headless", action="store_true", help="Rejected: human login requires a visible window.")
+
+    p_download = sub.add_parser("download", help="Safely download allowlisted courseware.")
+    p_download.add_argument("--url", default="")
+    p_download.add_argument("--ref", default="")
+    p_download.add_argument("--out", default="")
+    p_download.add_argument("--filename", default="")
+    p_download.add_argument("--profile", default="default")
+
+    p_links = sub.add_parser("links", help="Extract structured module sections and links.")
+    p_links.add_argument("--profile", default="default")
+    p_links.add_argument("--json", action="store_true", help="Print full JSON response.")
+
+    p_captions = sub.add_parser("captions", help="Extract caption tracks or visible transcripts.")
+    p_captions.add_argument("--profile", default="default")
+    p_captions.add_argument("--json", action="store_true", help="Print full JSON response.")
+
     p_save = sub.add_parser("save-recipe", help="Save recorded steps as a parameterized replay recipe.")
     p_save.add_argument("path")
     p_save.add_argument("--profile", default="default")
@@ -1380,6 +2712,8 @@ def main() -> int:
         return run_daemon(args)
     if args.command == "start":
         return cmd_start(args)
+    if args.command == "login":
+        return cmd_login(args)
     if args.command == "verify-log":
         key = resolve_hmac_key(Path(args.key_file) if args.key_file else None)
         ok, _, msg = verify_audit_log(
@@ -1415,6 +2749,21 @@ def main() -> int:
             res = rpc_call(args.profile, "/fill", {"ref": args.ref, "value": args.value})
         elif args.command == "text":
             res = rpc_call(args.profile, "/text", {"max_chars": args.max_chars})
+        elif args.command == "download":
+            res = rpc_call(
+                args.profile,
+                "/download",
+                {
+                    "url": args.url,
+                    "ref": args.ref,
+                    "out_dir": args.out,
+                    "filename": args.filename,
+                },
+            )
+        elif args.command == "links":
+            res = rpc_call(args.profile, "/links")
+        elif args.command == "captions":
+            res = rpc_call(args.profile, "/captions")
         elif args.command == "save-recipe":
             res = rpc_call(
                 args.profile,
@@ -1454,6 +2803,21 @@ def main() -> int:
         print(f"URL: {res['url']}")
         print(f"TITLE: {res['title']}")
         print(res.get("text", ""))
+    elif args.command == "links":
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        else:
+            print(f"URL: {res['url']}")
+            print(f"TITLE: {res['title']}")
+            print(res.get("framed_json", ""))
+    elif args.command == "captions":
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False))
+        elif res.get("found"):
+            print(f"URL: {res['url']}")
+            print(res.get("framed_captions", ""))
+        else:
+            print(res.get("hint", ""))
     else:
         print(json.dumps(res, ensure_ascii=False))
     return 0

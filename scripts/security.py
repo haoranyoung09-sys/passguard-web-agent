@@ -14,6 +14,7 @@ Provides deterministic, code-level guardrails:
 from __future__ import annotations
 
 import base64
+import fnmatch
 import json
 import re
 import time
@@ -21,11 +22,54 @@ import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
-from urllib.parse import parse_qs, unquote_plus, urlparse
+from urllib.parse import parse_qs, unquote, unquote_plus, urlparse
 
 import yaml
 
 ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060\ufeff]")
+
+DENIED_DOWNLOAD_EXTENSIONS = frozenset(
+    {
+        ".mp4",
+        ".m3u8",
+        ".mpd",
+        ".ts",
+        ".webm",
+        ".mkv",
+        ".avi",
+        ".mov",
+        ".mp3",
+        ".m4a",
+        ".wav",
+        ".ogg",
+        ".exe",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".msi",
+        ".sh",
+        ".dll",
+        ".js",
+        ".vbs",
+        ".scr",
+    }
+)
+
+DENIED_DOWNLOAD_MIME_PREFIXES = (
+    "video/",
+    "audio/",
+    "application/x-msdownload",
+    "application/x-dosexec",
+    "application/vnd.apple.mpegurl",
+    "application/dash+xml",
+)
+
+
+def _normalize_extension(ext: str) -> str:
+    cleaned = str(ext).strip().lower()
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.startswith(".") else f".{cleaned}"
 
 
 @dataclass(frozen=True)
@@ -101,6 +145,18 @@ VALID_CONTRACT_ACTIONS = {"navigate", "read", "click", "fill", "write"}
 VALID_CONFIRM_WRITE_MODES = {"strict", "smart", "none"}
 
 
+@dataclass(frozen=True)
+class ReadonlyPostRule:
+    """Narrow allowlist rule for strictly read-only POST requests."""
+
+    host_suffix: str
+    path_prefix: str
+    allowed_methods: list[str] = field(default_factory=list)
+    resource_types: list[str] = field(default_factory=list)
+    require_referer_domains: list[str] = field(default_factory=list)
+    allow_lti_launch: bool = False
+
+
 @dataclass
 class TaskContract:
     """OAuth-style scoped capability contract bound to a browser session."""
@@ -108,6 +164,14 @@ class TaskContract:
     task: str = "General browser session"
     domains: list[str] = field(default_factory=list)
     asset_domains: list[str] = field(default_factory=list)
+    embed_domains: list[str] = field(default_factory=list)
+    auth_domains: list[str] = field(default_factory=list)
+    auth_callback_paths: list[str] = field(default_factory=list)
+    blocked_url_patterns: list[str] = field(default_factory=list)
+    readonly_safe_post_rules: list[ReadonlyPostRule] = field(default_factory=list)
+    allow_downloads: bool = False
+    allowed_download_extensions: list[str] = field(default_factory=list)
+    allowed_download_roots: list[str] = field(default_factory=list)
     allow: set[str] = field(default_factory=lambda: set(VALID_CONTRACT_ACTIONS))
     max_write_requests: int | None = None
     confirm_writes: bool = True
@@ -139,13 +203,67 @@ class TaskContract:
         confirm_writes = bool(raw.get("confirm_writes", True))
         mode = str(raw.get("confirm_writes_mode", "strict" if confirm_writes else "none")).lower()
 
+        readonly_post_rules = [
+            ReadonlyPostRule(
+                host_suffix=str(entry.get("host_suffix", "")).strip().lower().lstrip("."),
+                path_prefix=str(entry.get("path_prefix", "")).strip(),
+                allowed_methods=[
+                    str(m).strip().lower()
+                    for m in (entry.get("allowed_methods") or [])
+                    if str(m).strip()
+                ],
+                resource_types=[
+                    str(rt).strip().lower()
+                    for rt in (entry.get("resource_types") or [])
+                    if str(rt).strip()
+                ],
+                require_referer_domains=[
+                    str(d).strip().lower()
+                    for d in (entry.get("require_referer_domains") or [])
+                    if str(d).strip()
+                ],
+                allow_lti_launch=bool(entry.get("allow_lti_launch", False)),
+            )
+            for entry in (raw.get("readonly_safe_post_rules") or [])
+        ]
+
+        normalized_extensions = [
+            ext
+            for raw_ext in (raw.get("allowed_download_extensions") or [])
+            if (ext := _normalize_extension(raw_ext))
+        ]
+
         max_writes = raw.get("max_write_requests")
         ttl = raw.get("expires_in_seconds")
         return cls(
             task=str(raw.get("task", "Scoped browser task")),
-            domains=[str(d).strip().lower() for d in raw.get("domains", []) if str(d).strip()],
+            domains=[str(d).strip().lower() for d in (raw.get("domains") or []) if str(d).strip()],
             asset_domains=[
-                str(d).strip().lower() for d in raw.get("asset_domains", []) if str(d).strip()
+                str(d).strip().lower() for d in (raw.get("asset_domains") or []) if str(d).strip()
+            ],
+            embed_domains=[
+                str(d).strip().lower() for d in (raw.get("embed_domains") or []) if str(d).strip()
+            ],
+            auth_domains=[
+                str(d).strip().lower() for d in (raw.get("auth_domains") or []) if str(d).strip()
+            ],
+            auth_callback_paths=[
+                str(p).strip().lower()
+                for p in (raw.get("auth_callback_paths") or [])
+                if str(p).strip()
+            ],
+            blocked_url_patterns=[
+                str(p).strip().lower()
+                for p in (raw.get("blocked_url_patterns") or [])
+                if str(p).strip()
+            ],
+            readonly_safe_post_rules=readonly_post_rules,
+            allow_downloads=bool(raw.get("allow_downloads", False)),
+            allowed_download_extensions=normalized_extensions,
+            allowed_download_roots=[
+                str(r).strip()
+                for r in (raw.get("allowed_download_roots") or [])
+                if str(r).strip()
             ],
             allow=allow,
             max_write_requests=int(max_writes) if max_writes is not None else None,
@@ -306,6 +424,219 @@ def narrow_domains(contract_domains: list[str], cli_domains: list[str]) -> list[
             f"are outside contract allowlist ({', '.join(base)})."
         )
     return narrowed
+
+
+def is_blocked_url(url: str, patterns: Iterable[str]) -> bool:
+    """Return True if the raw or percent-decoded URL path/query matches a blocked substring."""
+    parsed = urlparse(url)
+    raw_target = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    candidates = [raw_target.lower()]
+    decoded = raw_target
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+        candidates.append(decoded.lower())
+    for pattern in patterns:
+        cleaned = str(pattern).strip().lower()
+        if cleaned and any(cleaned in target for target in candidates):
+            return True
+    return False
+
+
+def _decode_and_validate_path(raw_path: str) -> str | None:
+    """Iteratively decode a URL path (up to 3 passes) and reject traversal or backslashes."""
+    decoded = raw_path
+    candidates = [raw_path]
+    for _ in range(3):
+        next_decoded = unquote(decoded)
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+        candidates.append(decoded)
+    for candidate in candidates:
+        if "\\" in candidate or ".." in candidate.split("/"):
+            return None
+    return decoded.lower()
+
+
+def is_auth_callback_url(url: str, callback_paths: Iterable[str]) -> bool:
+    """Return True if the URL path starts with any normalized auth callback prefix."""
+    path = _decode_and_validate_path(urlparse(url).path)
+    if path is None:
+        return False
+    for raw_prefix in callback_paths:
+        cleaned = str(raw_prefix).strip().lower()
+        if not cleaned:
+            continue
+        if not cleaned.startswith("/"):
+            cleaned = f"/{cleaned}"
+        if cleaned == "/":
+            if path.startswith("/"):
+                return True
+            continue
+        norm_prefix = cleaned.rstrip("/")
+        if not norm_prefix:
+            continue
+        if path == norm_prefix or path.startswith(f"{norm_prefix}/"):
+            return True
+    return False
+
+
+def _match_allowed_method(name: object, patterns: list[str]) -> bool:
+    if not isinstance(name, str):
+        return False
+    cleaned = name.strip().lower()
+    if not cleaned:
+        return False
+    return any(fnmatch.fnmatchcase(cleaned, pat) for pat in patterns)
+
+
+def is_readonly_safe_post(
+    url: str,
+    method: str,
+    resource_type: str,
+    post_data: str | None,
+    referer: str | None,
+    contract: TaskContract,
+) -> bool:
+    """Return True only when a POST matches a strict read-only contract rule."""
+    if method.upper() != "POST":
+        return False
+    if is_blocked_url(url, contract.blocked_url_patterns):
+        return False
+    if not contract.readonly_safe_post_rules:
+        return False
+
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        return False
+    host = parsed.hostname.lower()
+    path = _decode_and_validate_path(parsed.path)
+    if path is None:
+        return False
+    rt = (resource_type or "").strip().lower()
+    query_params = parse_qs(parsed.query, keep_blank_values=True)
+    allowed_lti_hosts = [
+        d for d in (*contract.domains, *contract.embed_domains) if d.strip()
+    ]
+
+    for rule in contract.readonly_safe_post_rules:
+        suffix = rule.host_suffix.strip().lower().lstrip(".")
+        prefix = rule.path_prefix.strip().lower()
+        if not suffix or not prefix or not prefix.rstrip("/"):
+            continue
+        if not (host == suffix or host.endswith(f".{suffix}")):
+            continue
+        if prefix.endswith("/"):
+            if not path.startswith(prefix):
+                continue
+        elif not (path == prefix or path.startswith(f"{prefix}/")):
+            continue
+        if rule.resource_types:
+            allowed_rts = {r.strip().lower() for r in rule.resource_types if r.strip()}
+            if rt not in allowed_rts:
+                continue
+        if rule.require_referer_domains:
+            req_refs = [d.strip() for d in rule.require_referer_domains if d.strip()]
+            if (
+                not req_refs
+                or not referer
+                or urlparse(referer).scheme.lower() not in {"http", "https"}
+                or not is_domain_allowed(referer, req_refs)
+            ):
+                continue
+
+        if rule.allow_lti_launch:
+            if not allowed_lti_hosts or not is_domain_allowed(url, allowed_lti_hosts):
+                continue
+            if not rule.allowed_methods:
+                return True
+
+        if rule.allowed_methods:
+            patterns = [p.strip().lower() for p in rule.allowed_methods if p.strip()]
+            if not patterns:
+                continue
+            has_info = any(key.lower() == "info" for key in query_params)
+            if has_info:
+                info_values = [
+                    part
+                    for key, values in query_params.items()
+                    if key.lower() == "info"
+                    for raw_val in values
+                    for part in raw_val.split(",")
+                ]
+                if not info_values or not all(
+                    _match_allowed_method(part, patterns) for part in info_values
+                ):
+                    continue
+            if not post_data:
+                continue
+            try:
+                payload = json.loads(post_data)
+            except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(payload, list) or not payload:
+                continue
+            if all(
+                isinstance(item, dict) and _match_allowed_method(item.get("methodname"), patterns)
+                for item in payload
+            ):
+                return True
+    return False
+
+
+def is_download_path_allowed(target_dir: Path, allowed_roots: Iterable[str]) -> bool:
+    """Return True if target_dir resolves inside at least one allowed download root."""
+    roots = [str(r).strip() for r in allowed_roots if str(r).strip()]
+    if not roots:
+        return False
+    target = Path(target_dir).expanduser().resolve()
+    return any(target.is_relative_to(Path(root).expanduser().resolve()) for root in roots)
+
+
+def is_download_file_allowed(
+    filename: str, content_type: str, allowed_extensions: Iterable[str]
+) -> tuple[bool, str]:
+    """Validate a download's extension and MIME type against hard denylists and allowlist."""
+    ext = Path(filename.strip()).suffix.lower()
+    if ext in DENIED_DOWNLOAD_EXTENSIONS:
+        return (False, f"DOWNLOAD_EXT_DENIED: Extension '{ext}' is explicitly prohibited.")
+
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    if mime and any(mime.startswith(prefix) for prefix in DENIED_DOWNLOAD_MIME_PREFIXES):
+        return (False, f"DOWNLOAD_MIME_DENIED: Content type '{mime}' is explicitly prohibited.")
+
+    allowed = {_normalize_extension(e) for e in allowed_extensions}
+    allowed.discard("")
+    if not allowed:
+        return (False, "DOWNLOAD_EXT_DENIED: No download extensions are allowed by contract.")
+    if not ext or ext not in allowed:
+        return (
+            False,
+            f"DOWNLOAD_EXT_DENIED: Extension '{ext or '(none)'}' is not in allowlist "
+            f"({', '.join(sorted(allowed))}).",
+        )
+    return (True, "ok")
+
+
+def narrow_download_roots(contract_roots: list[str], cli_roots: list[str]) -> list[str]:
+    """Strictly narrow contract_roots with cli_roots; reject any widening."""
+    base = [str(r).strip() for r in contract_roots if str(r).strip()]
+    req = [str(r).strip() for r in cli_roots if str(r).strip()]
+    if not req:
+        return base
+    if not base:
+        return req
+
+    rejected = [r for r in req if not is_download_path_allowed(Path(r), base)]
+    if rejected:
+        raise ValueError(
+            f"CONTRACT_WIDENING_DENIED: Requested download root(s) {', '.join(rejected)} "
+            f"are outside contract allowed_download_roots ({', '.join(base)})."
+        )
+    return req
 
 
 def is_domain_allowed(url: str, allowed_domains: Iterable[str]) -> bool:

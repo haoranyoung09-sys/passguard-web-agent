@@ -80,6 +80,31 @@ Add this to your MCP config (`mcpServers`). Pass `--lock-contract` (**Operator-L
 - [`contracts/readonly-research.yaml`](contracts/readonly-research.yaml) — Read-only web research (`max_write_requests: 0`, 30m TTL).
 - [`contracts/ecommerce-readonly.yaml`](contracts/ecommerce-readonly.yaml) — Price comparison & order lookup with separate `asset_domains` for static CDNs and zero writes allowed.
 - [`contracts/admin-draft-single-write.yaml`](contracts/admin-draft-single-write.yaml) — Back-office form filling capped at `1` OOB-confirmed write request with `--ephemeral` profile wipe on exit.
+- [`contracts/nottingham-moodle-readonly.yaml`](contracts/nottingham-moodle-readonly.yaml) — Read-only University of Nottingham Moodle contract with Microsoft Entra ID SSO, Echo360/SharePoint `embed_domains`, quiz/submission `blocked_url_patterns`, fail-closed `readonly_safe_post_rules`, and root-contained courseware downloads.
+
+---
+
+## PassGuard v0.4 & Nottingham Moodle Study Toolkit
+
+PassGuard v0.4 extends the browser guardrail engine for authenticated LMS study workflows without widening read-only guarantees:
+
+- **Human-only SSO login handover (`safe_browser.py login`)**: Opens a visible Chromium window (`--headless` rejected) for manual Microsoft Entra ID/MFA sign-in and persists cookies in a reusable profile.
+- **Granular contract controls**: Adds `embed_domains` (for embedded video/document iframes), `blocked_url_patterns` (deterministic blocklist for quiz attempts, submission edits, and forum posts), and fail-closed `readonly_safe_post_rules` (allowlisting specific read-only AJAX/LTI POSTs while keeping `max_write_requests: 0`).
+- **Root-contained safe downloads (`safe_browser.py download`)**: Enforces `allow_downloads`, `allowed_download_extensions`, and `allowed_download_roots`, plus narrowing-only `--no-downloads` and `--download-root` flags on `start`.
+- **Structured LMS inspection**: Adds `safe_browser.py links` (module sections and resource links) and `safe_browser.py captions` (caption tracks and visible transcripts).
+- **Moodle study toolkit (`scripts/moodle/`)**:
+  - `triage.py` — Pre-download ranking (`with_answers > neutral > no_answers`, `pdf > pptx > docx`), low-value filtering, 5-gram Jaccard deduplication (`deduplicate_extracted_texts`), and `materials-manifest.json` output.
+  - `module_scaffold.py` — Timeline-ordered `00-module-overview.md` and `NN-*.md` study folders with incremental preservation.
+  - `extract_material.py` — Redacted, injection-checked text extraction for `.pdf`, `.pptx`, `.docx`, `.vtt`, `.srt`, `.txt`, and `.md`.
+  - `ical_ddl.py` — Pure-stdlib RFC 5545 iCal deadline tracker (`configure`, `upcoming`).
+  - `lecture_transcribe.py` — User-operated Windows WASAPI loopback live audio transcriber with visual-cue checkpoints.
+
+Optional extras (install from repo root as needed):
+
+```bash
+pip install -e ".[moodle]"  # pypdf + python-pptx for .pdf/.pptx extraction
+pip install -e ".[audio]"   # pyaudiowpatch + faster-whisper for live WASAPI notes
+```
 
 ---
 
