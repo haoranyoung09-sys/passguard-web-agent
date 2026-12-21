@@ -16,9 +16,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from pptx import Presentation
-from pptx.util import Inches
-
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
@@ -84,6 +81,9 @@ def _build_minimal_docx(path: Path) -> None:
 
 def _build_sample_pptx(path: Path) -> None:
     """Create a sample .pptx deck with title, body, table, and speaker notes."""
+    from pptx import Presentation
+    from pptx.util import Inches
+
     prs = Presentation()
     slide = prs.slides.add_slide(prs.slide_layouts[1])
     slide.shapes.title.text = "Week 5 Raft Consensus"
@@ -106,20 +106,104 @@ class TestExtractMaterial(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
 
-            # 1. PPTX with speaker notes and table
-            pptx_path = tmp_dir / "slides.pptx"
-            _build_sample_pptx(pptx_path)
-            pptx_res = extract_file(pptx_path)
-            self.assertTrue(pptx_res["ok"])
-            self.assertEqual(pptx_res["kind"], "pptx")
-            self.assertEqual(pptx_res["page_or_slide_count"], 1)
-            self.assertIn("[Slide 1]", pptx_res["text"])
-            self.assertIn("Week 5 Raft Consensus", pptx_res["text"])
-            self.assertIn("Leader election guarantees safety.", pptx_res["text"])
-            self.assertIn("Term | Role", pptx_res["text"])
-            self.assertIn("Notes: Remember to explain split votes on this slide.", pptx_res["text"])
-            # Slide title should not be duplicated unnecessarily
-            self.assertEqual(pptx_res["text"].count("Week 5 Raft Consensus"), 1)
+            # 1a. PPTX missing optional dependency returns clean structured error
+            dummy_pptx = tmp_dir / "missing_dep.pptx"
+            dummy_pptx.write_bytes(b"PK\x03\x04")
+            real_import = builtins.__import__
+
+            def _missing_pptx(name, globals=None, locals=None, fromlist=(), level=0):
+                if name == "pptx" or name.startswith("pptx."):
+                    raise ImportError("No module named 'pptx'")
+                return real_import(name, globals, locals, fromlist, level)
+
+            with mock.patch.dict(sys.modules, {"pptx": None}):
+                with mock.patch("builtins.__import__", side_effect=_missing_pptx):
+                    missing_pptx_res = extract_file(dummy_pptx)
+            self.assertFalse(missing_pptx_res["ok"])
+            self.assertEqual(missing_pptx_res["kind"], "pptx")
+            self.assertIn("python-pptx", missing_pptx_res["error"])
+
+            # 1b. PPTX extraction via mocked Presentation (always runs in minimal CI)
+            title_shape = SimpleNamespace(
+                shape_id=1,
+                has_text_frame=True,
+                text_frame=SimpleNamespace(text="Week 5 Raft Consensus"),
+            )
+            body_shape = SimpleNamespace(
+                shape_id=2,
+                has_text_frame=True,
+                text_frame=SimpleNamespace(
+                    paragraphs=[SimpleNamespace(text="Leader election guarantees safety.")]
+                ),
+            )
+            table_shape = SimpleNamespace(
+                shape_id=3,
+                has_table=True,
+                table=SimpleNamespace(
+                    rows=[
+                        SimpleNamespace(
+                            cells=[SimpleNamespace(text="Term"), SimpleNamespace(text="Role")]
+                        ),
+                        SimpleNamespace(
+                            cells=[SimpleNamespace(text="1"), SimpleNamespace(text="Leader")]
+                        ),
+                    ]
+                ),
+            )
+
+            class _FakeShapes(list):
+                def __init__(self, items, title):
+                    super().__init__(items)
+                    self.title = title
+
+            fake_slide = SimpleNamespace(
+                shapes=_FakeShapes([title_shape, body_shape, table_shape], title=title_shape),
+                has_notes_slide=True,
+                notes_slide=SimpleNamespace(
+                    notes_text_frame=SimpleNamespace(
+                        text="Remember to explain split votes on this slide."
+                    )
+                ),
+            )
+            fake_pptx = SimpleNamespace(
+                Presentation=lambda _p: SimpleNamespace(slides=[fake_slide])
+            )
+            with mock.patch.dict(sys.modules, {"pptx": fake_pptx}):
+                mock_pptx_res = extract_file(dummy_pptx)
+            self.assertTrue(mock_pptx_res["ok"])
+            self.assertEqual(mock_pptx_res["kind"], "pptx")
+            self.assertEqual(mock_pptx_res["page_or_slide_count"], 1)
+            self.assertIn("[Slide 1]", mock_pptx_res["text"])
+            self.assertEqual(mock_pptx_res["text"].count("Week 5 Raft Consensus"), 1)
+            self.assertIn("Leader election guarantees safety.", mock_pptx_res["text"])
+            self.assertIn("Term | Role", mock_pptx_res["text"])
+            self.assertIn(
+                "Notes: Remember to explain split votes on this slide.",
+                mock_pptx_res["text"],
+            )
+            dummy_pptx.unlink()
+
+            # 1c. Real python-pptx extraction when optional dependency is installed
+            has_real_pptx = False
+            try:
+                import pptx  # noqa: F401
+            except ImportError:
+                pass
+            else:
+                has_real_pptx = True
+                pptx_path = tmp_dir / "slides.pptx"
+                _build_sample_pptx(pptx_path)
+                pptx_res = extract_file(pptx_path)
+                self.assertTrue(pptx_res["ok"])
+                self.assertEqual(pptx_res["kind"], "pptx")
+                self.assertEqual(pptx_res["page_or_slide_count"], 1)
+                self.assertIn("[Slide 1]", pptx_res["text"])
+                self.assertIn("Week 5 Raft Consensus", pptx_res["text"])
+                self.assertIn("Leader election guarantees safety.", pptx_res["text"])
+                self.assertIn("Term | Role", pptx_res["text"])
+                self.assertIn("Notes: Remember to explain split votes on this slide.", pptx_res["text"])
+                # Slide title should not be duplicated unnecessarily
+                self.assertEqual(pptx_res["text"].count("Week 5 Raft Consensus"), 1)
 
             # 2. DOCX stdlib extraction without duplicated table cells
             docx_path = tmp_dir / "notes.docx"
@@ -244,8 +328,12 @@ class TestExtractMaterial(unittest.TestCase):
             self.assertIsInstance(payload, list)
             extracted_names = [Path(item["path"]).name for item in payload]
             self.assertEqual(extracted_names, sorted(extracted_names))
-            self.assertIn("slides.pptx", extracted_names)
+            if has_real_pptx:
+                self.assertIn("slides.pptx", extracted_names)
             self.assertIn("notes.docx", extracted_names)
+            self.assertIn("lecture.vtt", extracted_names)
+            self.assertIn("captions.srt", extracted_names)
+            self.assertIn("readme.md", extracted_names)
             self.assertNotIn("malware.exe", extracted_names)
 
     def test_extract_pdf_graceful_or_real(self) -> None:
